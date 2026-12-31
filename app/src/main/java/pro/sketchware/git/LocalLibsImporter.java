@@ -59,27 +59,29 @@ public final class LocalLibsImporter {
             "https://jitpack.io"
     );
 
-    /** Artifacts already provided by Sketchware Pro built-in libraries (skip to avoid dup DEX). */
-    private static final Set<String> BUILT_IN_SKIP_GA = new HashSet<>(Arrays.asList(
-            "androidx.appcompat:appcompat",
-            "androidx.appcompat:appcompat-resources",
-            "androidx.core:core",
-            "androidx.core:core-ktx",
-            "androidx.activity:activity",
-            "androidx.fragment:fragment",
-            "androidx.constraintlayout:constraintlayout",
-            "androidx.coordinatorlayout:coordinatorlayout",
-            "androidx.recyclerview:recyclerview",
-            "androidx.cardview:cardview",
-            "androidx.drawerlayout:drawerlayout",
-            "androidx.viewpager:viewpager",
-            "androidx.viewpager2:viewpager2",
-            "androidx.swiperefreshlayout:swiperefreshlayout",
-            "com.google.android.material:material",
-            "com.google.code.gson:gson",
-            "com.github.bumptech.glide:glide",
-            "de.hdodenhof:circleimageview"
-    ));
+    /** Built-in library versions bundled with Sketchware Pro; skip only when project version <= bundled. */
+    private static final Map<String, String> BUILT_IN_VERSIONS = new HashMap<>();
+
+    static {
+        BUILT_IN_VERSIONS.put("androidx.appcompat:appcompat", "1.7.1");
+        BUILT_IN_VERSIONS.put("androidx.appcompat:appcompat-resources", "1.7.1");
+        BUILT_IN_VERSIONS.put("androidx.core:core", "1.17.0");
+        BUILT_IN_VERSIONS.put("androidx.core:core-ktx", "1.17.0");
+        BUILT_IN_VERSIONS.put("androidx.activity:activity", "1.11.0");
+        BUILT_IN_VERSIONS.put("androidx.fragment:fragment", "1.6.1");
+        BUILT_IN_VERSIONS.put("androidx.constraintlayout:constraintlayout", "2.2.1");
+        BUILT_IN_VERSIONS.put("androidx.coordinatorlayout:coordinatorlayout", "1.3.0");
+        BUILT_IN_VERSIONS.put("androidx.recyclerview:recyclerview", "1.4.0");
+        BUILT_IN_VERSIONS.put("androidx.cardview:cardview", "1.0.0");
+        BUILT_IN_VERSIONS.put("androidx.drawerlayout:drawerlayout", "1.1.1");
+        BUILT_IN_VERSIONS.put("androidx.viewpager:viewpager", "1.0.0");
+        BUILT_IN_VERSIONS.put("androidx.viewpager2:viewpager2", "1.1.0");
+        BUILT_IN_VERSIONS.put("androidx.swiperefreshlayout:swiperefreshlayout", "1.0.0");
+        BUILT_IN_VERSIONS.put("com.google.android.material:material", "1.13.0");
+        BUILT_IN_VERSIONS.put("com.google.code.gson:gson", "2.13.1");
+        BUILT_IN_VERSIONS.put("com.github.bumptech.glide:glide", "5.0.4");
+        BUILT_IN_VERSIONS.put("de.hdodenhof:circleimageview", "3.1.0");
+    }
 
     private static final Set<String> SKIP_CONFIGS = new HashSet<>(Arrays.asList(
             "testImplementation",
@@ -281,18 +283,17 @@ public final class LocalLibsImporter {
                 break;
             }
             String ga = d.groupArtifact();
-            if (BUILT_IN_SKIP_GA.contains(ga)) {
+            String version = d.version;
+            if ((version.isEmpty() || version.contains("$")) && bomManagedVersions.containsKey(ga)) {
+                version = bomManagedVersions.get(ga);
+            }
+            if (shouldSkipBuiltIn(ga, version)) {
                 report.skippedBuiltIns++;
                 continue;
             }
             if (skipComposeManaged && isProvidedByComposePack(d.group, d.artifact)) {
                 report.composeSkippedOffline++;
                 continue;
-            }
-
-            String version = d.version;
-            if ((version.isEmpty() || version.contains("$")) && bomManagedVersions.containsKey(ga)) {
-                version = bomManagedVersions.get(ga);
             }
             if (version.isEmpty() || version.contains("$") || version.contains("+")) {
                 report.failedItems.add(ga + " (unresolved version)");
@@ -310,11 +311,14 @@ public final class LocalLibsImporter {
                 final String[] errorHolder = new String[1];
                 final String rootDirName = d.artifact + "-v" + version + "-api" + minSdk;
 
-                // Fast path: reuse already cached & dexed library folder if present
+                // Fast path: ONLY reuse cache if .deps manifest exists AND every transitive dir is present
+                // (prevents missing transitive libs like MPChartLib when reusing MPChartCompose!)
                 File cachedDir = new File(getLocalLibsRoot(), rootDirName);
-                if (cachedDir.isDirectory() && new File(cachedDir, "classes.dex").isFile()) {
+                List<String> cachedDeps = readDepsManifest(cachedDir);
+                if (cachedDir.isDirectory() && new File(cachedDir, "classes.dex").isFile() && cachedDeps != null) {
                     writeCoordTag(cachedDir, ga);
                     toEnable.add(rootDirName);
+                    toEnable.addAll(cachedDeps);
                     report.mavenDepsResolved++;
                     continue;
                 }
@@ -386,8 +390,9 @@ public final class LocalLibsImporter {
                     report.failedItems.add(ga + ":" + version + " — " + errorHolder[0]);
                 } else {
                     if (new File(getLocalLibsRoot(), rootDirName).isDirectory()) {
-                        writeCoordTag(new File(getLocalLibsRoot(), rootDirName), ga);
+                        writeCoordTag(cachedDir, ga);
                         resolvedForDep.add(rootDirName);
+                        writeDepsManifest(cachedDir, resolvedForDep);
                     }
                     toEnable.addAll(resolvedForDep);
                     report.mavenDepsResolved++;
@@ -402,6 +407,67 @@ public final class LocalLibsImporter {
             report.resolvedNames.addAll(toEnable);
         }
         report.duplicatesRemoved = deduplicateProjectLocalLibraries(scId);
+    }
+
+    /**
+     * Returns true if any module declares a Compose BOM newer than bundled {@code compose.zip}
+     * ({@code 2024.12.00} / Compose 1.7.6 / Material3 1.3.1).
+     */
+    public static boolean hasNewerComposeBom(List<GradleProjectParser.ModuleInfo> modules) {
+        if (modules == null) return false;
+        for (GradleProjectParser.ModuleInfo m : modules) {
+            for (GradleProjectParser.DependencyCoord b : m.boms) {
+                if ("androidx.compose:compose-bom".equals(b.groupArtifact()) && b.hasResolvedVersion()) {
+                    if (compareVersionsPreferStable(b.version, "2024.12.00") > 0) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean shouldSkipBuiltIn(String ga, String requestedVersion) {
+        String bundled = BUILT_IN_VERSIONS.get(ga);
+        if (bundled == null) return false;
+        if (requestedVersion == null || requestedVersion.isEmpty()
+                || requestedVersion.contains("$") || requestedVersion.contains("+")) {
+            return true;
+        }
+        // Only skip when requested version <= bundled; download if project explicitly asks for a newer API
+        return compareVersionsPreferStable(requestedVersion, bundled) <= 0;
+    }
+
+    private static void writeDepsManifest(File rootDir, List<String> resolvedDirs) {
+        try {
+            Set<String> unique = new LinkedHashSet<>(resolvedDirs);
+            StringBuilder sb = new StringBuilder();
+            for (String d : unique) {
+                if (d != null && !d.isEmpty()) sb.append(d).append('\n');
+            }
+            FileUtil.writeFile(new File(rootDir, ".deps").getAbsolutePath(), sb.toString());
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static List<String> readDepsManifest(File rootDir) {
+        try {
+            File depsFile = new File(rootDir, ".deps");
+            if (!depsFile.isFile()) return null;
+            String raw = FileUtil.readFile(depsFile.getAbsolutePath());
+            List<String> out = new ArrayList<>();
+            File root = getLocalLibsRoot();
+            for (String line : raw.split("\n")) {
+                String d = line.trim();
+                if (d.isEmpty()) continue;
+                File dir = new File(root, d);
+                if (!dir.isDirectory()) return null; // Cache incomplete — re-resolve cleanly
+                out.add(d);
+            }
+            return out;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private static boolean isProvidedByComposePack(String group, String artifact) {
