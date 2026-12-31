@@ -82,6 +82,7 @@ public final class GradleProjectParser {
         public final String compileSdk;
         public final String versionCode;
         public final String versionName;
+        public final String javaVersion;
         public final List<String> productFlavors;
         public final List<String> buildTypes;
         public final List<String> projectDependencies; // e.g. ":core"
@@ -106,6 +107,7 @@ public final class GradleProjectParser {
                 String compileSdk,
                 String versionCode,
                 String versionName,
+                String javaVersion,
                 List<String> productFlavors,
                 List<String> buildTypes,
                 List<String> projectDependencies,
@@ -129,6 +131,7 @@ public final class GradleProjectParser {
             this.compileSdk = compileSdk;
             this.versionCode = versionCode;
             this.versionName = versionName;
+            this.javaVersion = javaVersion;
             this.productFlavors = productFlavors;
             this.buildTypes = buildTypes;
             this.projectDependencies = projectDependencies;
@@ -429,6 +432,13 @@ public final class GradleProjectParser {
                     || hasExtension(new File(srcMain, "kotlin"), ".kt");
         }
 
+        // Reject unevaluated Kotlin/Groovy expressions such as "ciVersionName ?: defaultVersionName"
+        if (looksLikeExpression(versionName)) {
+            versionName = "";
+        }
+
+        String javaVersion = resolveJavaVersion(stripped, usesKotlin || usesCompose);
+
         return new ModuleInfo(
                 modPath,
                 modDir,
@@ -445,6 +455,7 @@ public final class GradleProjectParser {
                 compileSdk,
                 versionCode,
                 versionName,
+                javaVersion,
                 productFlavors,
                 buildTypes,
                 projectDeps,
@@ -748,7 +759,7 @@ public final class GradleProjectParser {
         Matcher m = assign.matcher(stripped);
         while (m.find()) {
             String v = m.group(2).trim();
-            if (!v.contains("{") && !v.contains("(")) {
+            if (!looksLikeExpression(v)) {
                 out.put(m.group(1).trim(), v);
             }
         }
@@ -757,7 +768,10 @@ public final class GradleProjectParser {
         Pattern extraKts = Pattern.compile("extra\\s*\\[\\s*[\"']([^\"']+)[\"']\\s*]\\s*=\\s*[\"']?([^\"'\\r\\n;]+)[\"']?");
         Matcher em = extraKts.matcher(stripped);
         while (em.find()) {
-            out.put(em.group(1).trim(), em.group(2).trim());
+            String v = em.group(2).trim();
+            if (!looksLikeExpression(v)) {
+                out.put(em.group(1).trim(), v);
+            }
         }
 
         // Inside ext { key = "value" }
@@ -773,16 +787,48 @@ public final class GradleProjectParser {
         }
     }
 
+    private static boolean looksLikeExpression(String v) {
+        if (v == null || v.isEmpty()) return false;
+        return v.contains("{") || v.contains("}") || v.contains("(") || v.contains(")")
+                || v.contains("?:") || v.contains("?") || v.contains("==") || v.contains("!=")
+                || v.contains("&&") || v.contains("||") || v.contains("+ ") || v.contains(" +")
+                || v.contains(" if ") || v.contains(" else ");
+    }
+
+    private static String resolveJavaVersion(String strippedGradle, boolean defaultEleven) {
+        Matcher m = Pattern.compile(
+                "(?:sourceCompatibility|targetCompatibility|jvmTarget)\\s*(?:=|\\s)\\s*(?:JavaVersion\\.VERSION_|JvmTarget\\.JVM_|[\"'])?([0-9_]+)"
+        ).matcher(strippedGradle);
+        int maxMajor = 0;
+        while (m.find()) {
+            String raw = m.group(1).replace('_', '.');
+            if (raw.startsWith("1.")) raw = raw.substring(2);
+            try {
+                int major = Integer.parseInt(raw.split("\\.")[0]);
+                if (major > maxMajor) maxMajor = major;
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        // Sketchware Pro BuildSettings supports up to JVM target 11
+        if (maxMajor >= 11) return "11";
+        if (maxMajor == 10) return "10";
+        if (maxMajor == 9) return "1.9";
+        if (maxMajor == 8) return defaultEleven ? "11" : "1.8";
+        return defaultEleven ? "11" : "1.8";
+    }
+
     private static String resolveField(String text, String field, Map<String, String> vars, VersionCatalog catalog) {
         // Direct quoted literal
         String val = matchGroup(text, "\\b" + field + "\\s*(?:=|\\s)\\s*[\"']([^\"']+)[\"']");
         if (!val.isEmpty()) {
-            return interpolate(val, vars, catalog);
+            String resolved = interpolate(val, vars, catalog);
+            return looksLikeExpression(resolved) ? "" : resolved;
         }
         // Catalog or variable reference: e.g. versionName = libs.versions.appVersion.get()
         String ref = matchGroup(text, "\\b" + field + "\\s*(?:=|\\s)\\s*([a-zA-Z0-9_.]+)");
         if (!ref.isEmpty()) {
-            return resolveReference(ref, vars, catalog);
+            String resolved = resolveReference(ref, vars, catalog);
+            return looksLikeExpression(resolved) ? "" : resolved;
         }
         return "";
     }

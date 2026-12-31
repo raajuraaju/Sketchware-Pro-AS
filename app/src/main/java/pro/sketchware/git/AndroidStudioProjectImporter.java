@@ -32,6 +32,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
@@ -41,8 +42,11 @@ import javax.crypto.Cipher;
 import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
+import mod.hey.studios.build.BuildSettings;
+import mod.hey.studios.compiler.kotlin.ComposeDependencyManager;
 import mod.hey.studios.project.ProjectSettings;
 import mod.hey.studios.project.backup.BackupFactory;
+import mod.hilal.saif.android_manifest.AndroidManifestInjector;
 import pro.sketchware.utility.FileUtil;
 import pro.sketchware.utility.SketchwareUtil;
 
@@ -189,9 +193,14 @@ public final class AndroidStudioProjectImporter {
             ImportOptions options,
             ImportCallback callback
     ) {
+        AtomicBoolean cancelFlag = new AtomicBoolean(false);
         AlertDialog progressDlg = new MaterialAlertDialogBuilder(activity)
                 .setTitle("Cloning Repository")
                 .setMessage("Starting...")
+                .setNegativeButton("Skip Remaining Deps", (d, w) -> {
+                    cancelFlag.set(true);
+                    SketchwareUtil.toast("Will skip remaining dependencies after current step...");
+                })
                 .setCancelable(false)
                 .show();
         Handler main = new Handler(Looper.getMainLooper());
@@ -238,6 +247,7 @@ public final class AndroidStudioProjectImporter {
                         usedRealGit,
                         gitFallbackReason,
                         options,
+                        cancelFlag,
                         msg -> updateMsg(main, activity, progressDlg, msg)
                 );
 
@@ -302,9 +312,14 @@ public final class AndroidStudioProjectImporter {
     }
 
     private static void runZipImport(Activity activity, File zipFile, ImportOptions opts, ImportCallback callback) {
+        AtomicBoolean cancelFlag = new AtomicBoolean(false);
         AlertDialog progressDlg = new MaterialAlertDialogBuilder(activity)
                 .setTitle("Importing Android Studio Project")
                 .setMessage("Extracting archive...")
+                .setNegativeButton("Skip Remaining Deps", (d, w) -> {
+                    cancelFlag.set(true);
+                    SketchwareUtil.toast("Will skip remaining dependencies after current step...");
+                })
                 .setCancelable(false)
                 .show();
         Handler main = new Handler(Looper.getMainLooper());
@@ -322,6 +337,7 @@ public final class AndroidStudioProjectImporter {
                         false,
                         null,
                         opts,
+                        cancelFlag,
                         msg -> updateMsg(main, activity, progressDlg, msg)
                 );
                 main.post(() -> {
@@ -349,6 +365,7 @@ public final class AndroidStudioProjectImporter {
             boolean usedRealGit,
             String gitFallbackReason,
             ImportOptions options,
+            AtomicBoolean cancelFlag,
             LocalLibsImporter.ProgressListener progress
     ) throws Exception {
         progress.onProgress("Analyzing Gradle project structure...");
@@ -498,12 +515,14 @@ public final class AndroidStudioProjectImporter {
             allJniDirs.addAll(mod.jniLibDirs);
         }
 
-        // 7. Save custom AndroidManifest.xml
+        // 7. Save custom AndroidManifest.xml via AndroidManifestInjector (Injection/androidmanifest/custom_AndroidManifest.xml)
+        boolean manifestSaved = false;
         if (!manifestText.isEmpty()) {
             if (!manifestText.contains("package=\"") && !pkg.isEmpty()) {
                 manifestText = manifestText.replaceFirst("<manifest", "<manifest package=\"" + pkg + "\"");
             }
-            FileUtil.writeFile(new File(dataDir, "AndroidManifest.xml").getAbsolutePath(), manifestText);
+            AndroidManifestInjector.setCustomAndroidManifest(scId, manifestText, null);
+            manifestSaved = true;
         }
 
         // 8. Initialize minimal empty Sketchware data files & AppCompat library
@@ -513,13 +532,52 @@ public final class AndroidStudioProjectImporter {
         FileUtil.writeFile(new File(dataDir, "resource").getAbsolutePath(), "");
         FileUtil.writeFile(new File(dataDir, "library").getAbsolutePath(), "{\"compat\":{\"useYn\":\"Y\",\"data\":\"\"}}");
 
-        // 9. Configure ProjectSettings
+        // 9. Configure ProjectSettings & BuildSettings (JVM target!)
+        String targetJavaVer = (appModule.javaVersion != null && !appModule.javaVersion.isEmpty())
+                ? appModule.javaVersion
+                : ((hasKotlin || hasCompose) ? BuildSettings.SETTING_JAVA_VERSION_11 : BuildSettings.SETTING_JAVA_VERSION_1_8);
+        if ((hasKotlin || hasCompose) && BuildSettings.SETTING_JAVA_VERSION_1_8.equals(targetJavaVer)) {
+            targetJavaVer = BuildSettings.SETTING_JAVA_VERSION_11;
+        }
+
         ProjectSettings ps = new ProjectSettings(scId);
         ps.setValue(ProjectSettings.SETTING_MINIMUM_SDK_VERSION, minSdk);
         ps.setValue(ProjectSettings.SETTING_TARGET_SDK_VERSION, targetSdk);
         ps.setValue(ProjectSettings.SETTING_ENABLE_COMPOSE, hasCompose ? "true" : "false");
 
-        // 10. Copy jniLibs + local libs/*.jar/*.aar + resolve Gradle Maven dependencies
+        BuildSettings bs = new BuildSettings(scId);
+        bs.setValue(BuildSettings.SETTING_JAVA_VERSION, targetJavaVer);
+
+        // 10. If Compose project, install bundled offline Compose pack (includes Material3 + compiler plugin) FIRST
+        boolean composePackReady = false;
+        String composePackMsg = "";
+        if (hasCompose) {
+            progress.onProgress("Setting up Jetpack Compose pack (Material3 + compiler plugin)...");
+            CountDownLatch composeLatch = new CountDownLatch(1);
+            boolean[] okHolder = new boolean[]{false};
+            String[] msgHolder = new String[]{""};
+            ComposeDependencyManager.setupComposeForProject(activity, scId, new ComposeDependencyManager.ProgressCallback() {
+                @Override
+                public void onStatus(String message) {
+                    progress.onProgress(message);
+                }
+
+                @Override
+                public void onComplete(boolean success, String summary) {
+                    okHolder[0] = success;
+                    msgHolder[0] = summary != null ? summary : "";
+                    composeLatch.countDown();
+                }
+            });
+            try {
+                composeLatch.await();
+            } catch (InterruptedException ignored) {
+            }
+            composePackReady = okHolder[0];
+            composePackMsg = msgHolder[0];
+        }
+
+        // 11. Copy jniLibs + local libs/*.jar/*.aar + resolve Gradle Maven dependencies
         LocalLibsImporter.ImportReport libReport = new LocalLibsImporter.ImportReport();
         if (options.copyLocalLibsAndJni) {
             progress.onProgress("Copying native libs (jniLibs)...");
@@ -527,17 +585,19 @@ public final class AndroidStudioProjectImporter {
             LocalLibsImporter.importLocalLibFiles(allLocalLibs, scId, minSdkInt, libReport, progress);
         }
         if (options.resolveGradleDeps) {
-            LocalLibsImporter.resolveGradleDependencies(parsed, closure, scId, minSdkInt, libReport, progress);
+            LocalLibsImporter.resolveGradleDependencies(
+                    parsed, closure, scId, minSdkInt, composePackReady, cancelFlag, libReport, progress
+            );
         }
 
-        // 11. Optional best-effort visual layout + Java-to-Blocks conversion
+        // 12. Optional best-effort visual layout + Java-to-Blocks conversion
         VisualProjectConverter.ConversionReport convReport = null;
         if (options.convertVisualBlocks) {
             progress.onProgress("Converting layouts & Java to visual blocks...");
             convReport = VisualProjectConverter.convert(activity, scId, resDestRoot, javaDestRoot);
         }
 
-        // 12. Attach real .git repository to project if JGit clone succeeded
+        // 13. Attach real .git repository to project if JGit clone succeeded
         boolean gitAttached = false;
         if (usedRealGit) {
             progress.onProgress("Attaching Git repository history...");
@@ -548,18 +608,24 @@ public final class AndroidStudioProjectImporter {
             }
         }
 
-        // 13. Build clear summary report
+        // 14. Build clear summary report
         StringBuilder sb = new StringBuilder();
         sb.append("App: ").append(appName).append("\n");
         sb.append("Package: ").append(pkg).append("\n");
         sb.append("SDK: minSdk ").append(minSdk).append(" / targetSdk ").append(targetSdk).append("\n");
+        sb.append("JVM target: ").append(targetJavaVer).append("\n");
         sb.append("Version: ").append(verName).append(" (").append(verCode).append(")\n");
         sb.append("Module: ").append(appModule.path);
         if (!selectedFlavor.isEmpty()) sb.append("  Flavor: ").append(selectedFlavor);
         sb.append("  BuildType: ").append(selectedBuildType).append("\n");
         sb.append("Modules merged: ").append(closure.size()).append("\n");
+        sb.append("Custom manifest saved: ").append(manifestSaved ? "Yes" : "No").append("\n");
         sb.append("Kotlin detected: ").append(hasKotlin ? "Yes (auto-enabled by compiler)" : "No").append("\n");
-        sb.append("Compose detected: ").append(hasCompose ? "Yes (enabled in settings)" : "No").append("\n");
+        sb.append("Compose detected: ").append(hasCompose ? "Yes" : "No");
+        if (hasCompose && !composePackMsg.isEmpty()) {
+            sb.append(" (").append(composePackMsg).append(")");
+        }
+        sb.append("\n");
         sb.append("Git history: ").append(gitAttached ? "Yes (JGit — pull/diff/log/push ready)"
                 : (gitFallbackReason != null ? "No (ZIP fallback: " + gitFallbackReason + ")" : "No (ZIP import)")).append("\n\n");
 
@@ -574,8 +640,13 @@ public final class AndroidStudioProjectImporter {
         sb.append("  • Version catalog entries: ").append(parsed.catalog.libraries.size()).append("\n");
         sb.append("  • Custom Maven repos added: ").append(libReport.mavenReposAdded).append("\n");
         sb.append("  • BOMs resolved: ").append(libReport.bomsResolved).append("\n");
-        sb.append("  • Maven deps downloaded: ").append(libReport.mavenDepsResolved).append("\n");
+        sb.append("  • Maven deps resolved: ").append(libReport.mavenDepsResolved).append("\n");
+        sb.append("  • Compose deps covered offline: ").append(libReport.composeSkippedOffline).append("\n");
         sb.append("  • Built-in duplicates skipped: ").append(libReport.skippedBuiltIns).append("\n");
+        sb.append("  • Older duplicate versions pruned: ").append(libReport.duplicatesRemoved).append("\n");
+        if (libReport.cancelledEarly) {
+            sb.append("  • Note: Remaining dependencies were skipped by user.\n");
+        }
         if (!libReport.failedItems.isEmpty()) {
             sb.append("  • Unresolved/warnings (").append(libReport.failedItems.size()).append("):\n");
             int lim = Math.min(10, libReport.failedItems.size());
@@ -585,6 +656,17 @@ public final class AndroidStudioProjectImporter {
             if (libReport.failedItems.size() > lim) {
                 sb.append("      ... and ").append(libReport.failedItems.size() - lim).append(" more\n");
             }
+        }
+
+        int targetSdkInt = 34;
+        try {
+            targetSdkInt = Integer.parseInt(targetSdk);
+        } catch (NumberFormatException ignored) {
+        }
+        if (targetSdkInt >= 35) {
+            sb.append("\nTip: This project targets API ").append(targetSdkInt)
+                    .append(". If compilation reports missing newer Android SDK symbols, set an API ")
+                    .append(targetSdkInt).append(" android.jar in Build Settings → Custom android.jar.\n");
         }
 
         if (convReport != null) {
