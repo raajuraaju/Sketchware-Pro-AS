@@ -2,14 +2,16 @@ package pro.sketchware.git;
 
 import android.app.Activity;
 import android.content.Context;
+import android.graphics.Typeface;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
 import android.util.TypedValue;
-import android.view.ViewGroup;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import androidx.appcompat.app.AlertDialog;
@@ -17,7 +19,6 @@ import androidx.appcompat.app.AlertDialog;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.gson.Gson;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -30,6 +31,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
@@ -39,22 +41,49 @@ import javax.crypto.Cipher;
 import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
-import a.a.a.wq;
 import mod.hey.studios.project.ProjectSettings;
 import mod.hey.studios.project.backup.BackupFactory;
 import pro.sketchware.utility.FileUtil;
 import pro.sketchware.utility.SketchwareUtil;
 
 /**
- * Imports any standard Android Studio Gradle project (.zip) or clones a GitHub repository
- * directly into a runnable Sketchware Pro project (Java, Kotlin, Jetpack Compose, XML,
- * Resources, Assets, and AndroidManifest.xml).
+ * Android Studio–style project importer and Git cloner for Sketchware Pro.
+ * <p>
+ * Supports:
+ * <ul>
+ *     <li>Real JGit {@code git clone} with history/branches/pull/diff (with GitHub ZIP fallback)</li>
+ *     <li>Full Gradle static parsing ({@code build.gradle(.kts)}, {@code libs.versions.toml},
+ *         {@code gradle.properties}, {@code ext}/{@code val}, {@code platform(...)} BOMs)</li>
+ *     <li>Multi-module discovery &amp; recursive {@code project(":lib")} merging + flavor/buildType choice</li>
+ *     <li>{@code libs/*.jar/*.aar} (D8 dexed &amp; registered) and {@code jniLibs/*.so} copy</li>
+ *     <li>Automatic Maven dependency download via {@code DependencyResolver} + custom repos</li>
+ *     <li>Optional best-effort XML layout &amp; Java-to-Blocks visual conversion</li>
+ * </ul>
  */
 public final class AndroidStudioProjectImporter {
 
     public interface ImportCallback {
         void onImportSuccess(String scId, String projectName);
         void onImportError(String errorMessage);
+    }
+
+    public static final class ImportOptions {
+        public boolean useJGitClone = true;
+        public boolean resolveGradleDeps = true;
+        public boolean copyLocalLibsAndJni = true;
+        public boolean convertVisualBlocks = false;
+    }
+
+    private static final class Result {
+        final String scId;
+        final String projectName;
+        final String summary;
+
+        Result(String scId, String projectName, String summary) {
+            this.scId = scId;
+            this.projectName = projectName;
+            this.summary = summary;
+        }
     }
 
     private AndroidStudioProjectImporter() {
@@ -69,23 +98,23 @@ public final class AndroidStudioProjectImporter {
         layout.setPadding(pad, dp(activity, 8), pad, 0);
 
         TextView hint = new TextView(activity);
-        hint.setText("Enter a GitHub repository URL (e.g. https://github.com/user/MyApp) or user/repo");
+        hint.setText("Enter a Git repository URL (GitHub, GitLab, etc.) or owner/repo");
         hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         hint.setPadding(0, 0, 0, dp(activity, 8));
         layout.addView(hint);
 
         EditText etUrl = new EditText(activity);
-        etUrl.setHint("https://github.com/owner/repo");
+        etUrl.setHint("https://github.com/owner/repo.git");
         etUrl.setSingleLine(true);
         layout.addView(etUrl);
 
         EditText etBranch = new EditText(activity);
-        etBranch.setHint("Branch (optional, auto-detects main/master)");
+        etBranch.setHint("Branch (optional, auto-detects default)");
         etBranch.setSingleLine(true);
         layout.addView(etBranch);
 
         EditText etToken = new EditText(activity);
-        etToken.setHint("GitHub Token (optional, for private repos)");
+        etToken.setHint("Git Token (optional, for private repos)");
         etToken.setSingleLine(true);
         etToken.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         String savedToken = activity.getSharedPreferences("sw_github_sync", Context.MODE_PRIVATE)
@@ -93,9 +122,32 @@ public final class AndroidStudioProjectImporter {
         if (!savedToken.isEmpty()) etToken.setText(savedToken);
         layout.addView(etToken);
 
+        CheckBox cbGit = new CheckBox(activity);
+        cbGit.setText("Use real Git clone (history, pull, diff, push)");
+        cbGit.setChecked(true);
+        layout.addView(cbGit);
+
+        CheckBox cbDeps = new CheckBox(activity);
+        cbDeps.setText("Resolve Gradle dependencies (Maven / BOM / TOML)");
+        cbDeps.setChecked(true);
+        layout.addView(cbDeps);
+
+        CheckBox cbLibs = new CheckBox(activity);
+        cbLibs.setText("Copy libs/*.jar/*.aar & jniLibs/*.so");
+        cbLibs.setChecked(true);
+        layout.addView(cbLibs);
+
+        CheckBox cbVisual = new CheckBox(activity);
+        cbVisual.setText("Convert XML layouts & Java to visual blocks");
+        cbVisual.setChecked(false);
+        layout.addView(cbVisual);
+
+        ScrollView scroll = new ScrollView(activity);
+        scroll.addView(layout);
+
         new MaterialAlertDialogBuilder(activity)
-                .setTitle("Clone from GitHub")
-                .setView(layout)
+                .setTitle("Clone Repository (Android Studio Mode)")
+                .setView(scroll)
                 .setPositiveButton("Clone & Import", (d, w) -> {
                     String rawUrl = etUrl.getText().toString().trim();
                     String branch = etBranch.getText().toString().trim();
@@ -108,7 +160,12 @@ public final class AndroidStudioProjectImporter {
                         activity.getSharedPreferences("sw_github_sync", Context.MODE_PRIVATE)
                                 .edit().putString("pat", token).apply();
                     }
-                    cloneFromGitHub(activity, rawUrl, branch, token, callback);
+                    ImportOptions opts = new ImportOptions();
+                    opts.useJGitClone = cbGit.isChecked();
+                    opts.resolveGradleDeps = cbDeps.isChecked();
+                    opts.copyLocalLibsAndJni = cbLibs.isChecked();
+                    opts.convertVisualBlocks = cbVisual.isChecked();
+                    cloneFromGitHub(activity, rawUrl, branch, token, opts, callback);
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
@@ -121,77 +178,76 @@ public final class AndroidStudioProjectImporter {
             String token,
             ImportCallback callback
     ) {
+        cloneFromGitHub(activity, repoUrlOrSlug, branch, token, new ImportOptions(), callback);
+    }
+
+    public static void cloneFromGitHub(
+            Activity activity,
+            String repoUrlOrSlug,
+            String branch,
+            String token,
+            ImportOptions options,
+            ImportCallback callback
+    ) {
         AlertDialog progressDlg = new MaterialAlertDialogBuilder(activity)
                 .setTitle("Cloning Repository")
-                .setMessage("Downloading repository archive from GitHub...")
+                .setMessage("Starting...")
                 .setCancelable(false)
                 .show();
+        Handler main = new Handler(Looper.getMainLooper());
 
         new Thread(() -> {
+            File staging = new File(activity.getCacheDir(), "as_clone_" + System.currentTimeMillis());
             File tempZip = null;
+            boolean usedRealGit = false;
+            String gitFallbackReason = null;
+
             try {
-                String slug = parseGitHubSlug(repoUrlOrSlug);
-                if (slug == null) {
-                    throw new IllegalArgumentException("Invalid GitHub URL or owner/repo: " + repoUrlOrSlug);
-                }
-
-                List<String> branchesToTry = new ArrayList<>();
-                if (branch != null && !branch.isEmpty()) {
-                    branchesToTry.add(branch);
-                } else {
-                    branchesToTry.add("main");
-                    branchesToTry.add("master");
-                }
-
-                tempZip = new File(activity.getCacheDir(), "gh_clone_" + System.currentTimeMillis() + ".zip");
-                boolean downloaded = false;
-                String lastErr = "";
-
-                for (String br : branchesToTry) {
-                    String apiZipUrl = "https://api.github.com/repos/" + slug + "/zipball/" + br;
-                    String codeloadUrl = "https://codeload.github.com/" + slug + "/zip/refs/heads/" + br;
-                    String targetUrl = (token != null && !token.isEmpty()) ? apiZipUrl : codeloadUrl;
-
-                    HttpURLConnection conn = (HttpURLConnection) new URL(targetUrl).openConnection();
-                    conn.setConnectTimeout(20000);
-                    conn.setReadTimeout(60000);
-                    conn.setInstanceFollowRedirects(true);
-                    conn.setRequestProperty("User-Agent", "SketchwarePro-GitImporter/1.0");
-                    if (token != null && !token.isEmpty()) {
-                        conn.setRequestProperty("Authorization", "Bearer " + token);
-                        conn.setRequestProperty("Accept", "application/vnd.github+json");
-                    }
-
-                    int code = conn.getResponseCode();
-                    if (code >= 200 && code < 300) {
-                        try (InputStream in = conn.getInputStream();
-                             FileOutputStream fos = new FileOutputStream(tempZip)) {
-                            byte[] buf = new byte[16384];
-                            int n;
-                            while ((n = in.read(buf)) > 0) {
-                                fos.write(buf, 0, n);
-                            }
-                        }
-                        downloaded = true;
-                        break;
-                    } else {
-                        lastErr = "HTTP " + code + " (" + br + ")";
+                // 1. Try real JGit clone first if enabled
+                if (options.useJGitClone) {
+                    try {
+                        updateMsg(main, activity, progressDlg, "Cloning with JGit (preserving history)...");
+                        JGitManager.cloneRepository(repoUrlOrSlug, branch, token, staging,
+                                msg -> updateMsg(main, activity, progressDlg, msg));
+                        usedRealGit = new File(staging, ".git").isDirectory();
+                    } catch (Exception gitErr) {
+                        gitFallbackReason = gitErr.getMessage();
+                        FileUtil.deleteFile(staging.getAbsolutePath());
+                        updateMsg(main, activity, progressDlg, "JGit failed, falling back to GitHub ZIP...");
                     }
                 }
 
-                if (!downloaded || !tempZip.exists() || tempZip.length() == 0) {
-                    throw new IllegalStateException("Failed to download repo: " + lastErr);
+                // 2. Fallback to GitHub ZIP archive if JGit disabled or failed
+                if (!usedRealGit) {
+                    String slug = parseGitHubSlug(repoUrlOrSlug);
+                    if (slug == null) {
+                        throw new IllegalArgumentException(gitFallbackReason != null
+                                ? "Clone failed: " + gitFallbackReason
+                                : "Invalid GitHub URL or owner/repo: " + repoUrlOrSlug);
+                    }
+                    tempZip = downloadGitHubZip(activity, slug, branch, token);
+                    staging.mkdirs();
+                    unzipSafe(tempZip, staging);
                 }
 
-                String repoName = slug.contains("/") ? slug.substring(slug.indexOf('/') + 1) : slug;
-                Result res = importZipInternal(activity, tempZip, repoName);
+                String repoName = inferRepoName(repoUrlOrSlug);
+                Result res = importDirectoryInternal(
+                        activity,
+                        staging,
+                        repoName,
+                        usedRealGit,
+                        gitFallbackReason,
+                        options,
+                        msg -> updateMsg(main, activity, progressDlg, msg)
+                );
 
-                new Handler(Looper.getMainLooper()).post(() -> {
+                main.post(() -> {
                     if (!activity.isFinishing() && progressDlg.isShowing()) progressDlg.dismiss();
                     if (callback != null) callback.onImportSuccess(res.scId, res.projectName);
+                    showSummaryDialog(activity, "Import Complete: " + res.projectName, res.summary);
                 });
             } catch (Exception e) {
-                new Handler(Looper.getMainLooper()).post(() -> {
+                main.post(() -> {
                     if (!activity.isFinishing() && progressDlg.isShowing()) progressDlg.dismiss();
                     if (callback != null) callback.onImportError(e.getMessage());
                 });
@@ -200,271 +256,527 @@ public final class AndroidStudioProjectImporter {
                     //noinspection ResultOfMethodCallIgnored
                     tempZip.delete();
                 }
+                if (staging.exists()) {
+                    FileUtil.deleteFile(staging.getAbsolutePath());
+                }
             }
         }).start();
     }
 
     public static void importZipWithDialog(Activity activity, File zipFile, ImportCallback callback) {
         if (activity == null || zipFile == null || !zipFile.exists()) return;
+
+        int pad = dp(activity, 18);
+        LinearLayout layout = new LinearLayout(activity);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setPadding(pad, dp(activity, 8), pad, 0);
+
+        CheckBox cbDeps = new CheckBox(activity);
+        cbDeps.setText("Resolve Gradle dependencies (Maven / BOM / TOML)");
+        cbDeps.setChecked(true);
+        layout.addView(cbDeps);
+
+        CheckBox cbLibs = new CheckBox(activity);
+        cbLibs.setText("Copy libs/*.jar/*.aar & jniLibs/*.so");
+        cbLibs.setChecked(true);
+        layout.addView(cbLibs);
+
+        CheckBox cbVisual = new CheckBox(activity);
+        cbVisual.setText("Convert XML layouts & Java to visual blocks");
+        cbVisual.setChecked(false);
+        layout.addView(cbVisual);
+
+        new MaterialAlertDialogBuilder(activity)
+                .setTitle("Import Android Studio ZIP")
+                .setView(layout)
+                .setPositiveButton("Import", (d, w) -> {
+                    ImportOptions opts = new ImportOptions();
+                    opts.useJGitClone = false;
+                    opts.resolveGradleDeps = cbDeps.isChecked();
+                    opts.copyLocalLibsAndJni = cbLibs.isChecked();
+                    opts.convertVisualBlocks = cbVisual.isChecked();
+                    runZipImport(activity, zipFile, opts, callback);
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private static void runZipImport(Activity activity, File zipFile, ImportOptions opts, ImportCallback callback) {
         AlertDialog progressDlg = new MaterialAlertDialogBuilder(activity)
                 .setTitle("Importing Android Studio Project")
-                .setMessage("Extracting sources, resources, and manifest...")
+                .setMessage("Extracting archive...")
                 .setCancelable(false)
                 .show();
+        Handler main = new Handler(Looper.getMainLooper());
 
         new Thread(() -> {
+            File staging = new File(activity.getCacheDir(), "as_import_" + System.currentTimeMillis());
             try {
+                staging.mkdirs();
+                unzipSafe(zipFile, staging);
                 String fallbackName = FileUtil.getFileNameNoExtension(zipFile.getName());
-                Result res = importZipInternal(activity, zipFile, fallbackName);
-                new Handler(Looper.getMainLooper()).post(() -> {
+                Result res = importDirectoryInternal(
+                        activity,
+                        staging,
+                        fallbackName,
+                        false,
+                        null,
+                        opts,
+                        msg -> updateMsg(main, activity, progressDlg, msg)
+                );
+                main.post(() -> {
                     if (!activity.isFinishing() && progressDlg.isShowing()) progressDlg.dismiss();
                     if (callback != null) callback.onImportSuccess(res.scId, res.projectName);
+                    showSummaryDialog(activity, "Import Complete: " + res.projectName, res.summary);
                 });
             } catch (Exception e) {
-                new Handler(Looper.getMainLooper()).post(() -> {
+                main.post(() -> {
                     if (!activity.isFinishing() && progressDlg.isShowing()) progressDlg.dismiss();
                     if (callback != null) callback.onImportError(e.getMessage());
                 });
+            } finally {
+                if (staging.exists()) {
+                    FileUtil.deleteFile(staging.getAbsolutePath());
+                }
             }
         }).start();
     }
 
-    private static final class Result {
-        final String scId;
-        final String projectName;
+    private static Result importDirectoryInternal(
+            Activity activity,
+            File extractedRoot,
+            String fallbackName,
+            boolean usedRealGit,
+            String gitFallbackReason,
+            ImportOptions options,
+            LocalLibsImporter.ProgressListener progress
+    ) throws Exception {
+        progress.onProgress("Analyzing Gradle project structure...");
+        GradleProjectParser.ParsedProject parsed = GradleProjectParser.parse(extractedRoot);
 
-        Result(String scId, String projectName) {
-            this.scId = scId;
-            this.projectName = projectName;
+        if (parsed.modules.isEmpty()) {
+            throw new IllegalStateException("No Android module (src/main/) found in repository.");
         }
-    }
 
-    private static Result importZipInternal(Context context, File zipFile, String fallbackName) throws Exception {
-        File staging = new File(context.getCacheDir(), "as_import_" + System.currentTimeMillis());
-        if (staging.exists()) FileUtil.deleteFile(staging.getAbsolutePath());
-        staging.mkdirs();
+        // 1. Pick app module (prompt user if multiple exist)
+        GradleProjectParser.ModuleInfo appModule;
+        List<GradleProjectParser.ModuleInfo> candidates = parsed.appModules.isEmpty()
+                ? new ArrayList<>(parsed.modules.values())
+                : parsed.appModules;
+        if (candidates.size() == 1) {
+            appModule = candidates.get(0);
+        } else {
+            String[] labels = new String[candidates.size()];
+            for (int i = 0; i < candidates.size(); i++) labels[i] = candidates.get(i).displayName();
+            int chosen = promptChoiceBlocking(activity, "Select App Module", labels);
+            appModule = candidates.get(Math.max(0, Math.min(chosen, candidates.size() - 1)));
+        }
 
+        // 2. Pick product flavor / build type if declared
+        String selectedFlavor = "";
+        if (!appModule.productFlavors.isEmpty()) {
+            String[] flavors = appModule.productFlavors.toArray(new String[0]);
+            int chosen = promptChoiceBlocking(activity, "Select Product Flavor", flavors);
+            selectedFlavor = flavors[Math.max(0, Math.min(chosen, flavors.length - 1))];
+        }
+        String selectedBuildType = "debug";
+        if (!appModule.buildTypes.isEmpty()) {
+            List<String> btList = new ArrayList<>(appModule.buildTypes);
+            if (!btList.contains("debug")) btList.add(0, "debug");
+            String[] types = btList.toArray(new String[0]);
+            int chosen = promptChoiceBlocking(activity, "Select Build Type", types);
+            selectedBuildType = types[Math.max(0, Math.min(chosen, types.length - 1))];
+        }
+
+        // 3. Collect module closure (all referenced local :lib modules + selected app module)
+        List<GradleProjectParser.ModuleInfo> closure = parsed.collectModuleClosure(appModule);
+
+        // 4. Determine app metadata from parsed Gradle + AndroidManifest.xml
+        String manifestText = "";
+        if (appModule.srcMain != null) {
+            File mf = new File(appModule.srcMain, "AndroidManifest.xml");
+            if (mf.isFile()) manifestText = FileUtil.readFile(mf.getAbsolutePath());
+        }
+
+        String pkg = !appModule.applicationId.isEmpty() ? appModule.applicationId : appModule.namespace;
+        if (pkg.isEmpty()) pkg = "com.imported." + sanitizePkgPart(fallbackName);
+
+        String appName = extractRegex(manifestText, "android:label\\s*=\\s*[\"']([^\"'@]+)[\"']");
+        if (appName.isEmpty() && appModule.srcMain != null) {
+            File stringsXml = new File(appModule.srcMain, "res/values/strings.xml");
+            if (stringsXml.isFile()) {
+                appName = extractRegex(FileUtil.readFile(stringsXml.getAbsolutePath()),
+                        "<string[^>]*name=[\"']app_name[\"'][^>]*>([^<]+)</string>");
+            }
+        }
+        if (appName.isEmpty()) appName = fallbackName.replaceAll("[-_]+", " ").trim();
+        if (appName.isEmpty()) appName = "Imported App";
+
+        String minSdk = !appModule.minSdk.isEmpty() ? appModule.minSdk : "24";
+        String targetSdk = !appModule.targetSdk.isEmpty() ? appModule.targetSdk : "34";
+        String verCode = !appModule.versionCode.isEmpty() ? appModule.versionCode : "1";
+        String verName = !appModule.versionName.isEmpty() ? appModule.versionName : "1.0";
+        int minSdkInt;
         try {
-            // 1. Unzip safely with zip-slip protection
-            String canonicalBase = staging.getCanonicalPath() + File.separator;
-            try (ZipInputStream zis = new ZipInputStream(new FileInputStream(zipFile))) {
-                byte[] buf = new byte[16384];
-                ZipEntry entry;
-                while ((entry = zis.getNextEntry()) != null) {
-                    String name = entry.getName().replace('\\', '/');
-                    if (name.isEmpty() || name.contains("..")) {
-                        zis.closeEntry();
-                        continue;
+            minSdkInt = Integer.parseInt(minSdk);
+        } catch (NumberFormatException e) {
+            minSdkInt = 24;
+        }
+
+        // 5. Allocate Sketchware project directories
+        String scId = BackupFactory.getNewScId();
+        File baseExt = Environment.getExternalStorageDirectory();
+        File myscDir = new File(baseExt, ".sketchware/mysc/list/" + scId);
+        File dataDir = new File(baseExt, ".sketchware/data/" + scId);
+        File filesDir = new File(dataDir, "files");
+        File javaDestRoot = new File(filesDir, "java");
+        File resDestRoot = new File(filesDir, "resource");
+        File assetsDestRoot = new File(filesDir, "assets");
+        myscDir.mkdirs();
+        javaDestRoot.mkdirs();
+        resDestRoot.mkdirs();
+        assetsDestRoot.mkdirs();
+
+        HashMap<String, Object> projMeta = new HashMap<>();
+        projMeta.put("sc_id", scId);
+        projMeta.put("my_app_name", appName);
+        projMeta.put("my_ws_name", appName);
+        projMeta.put("my_sc_pkg_name", pkg);
+        projMeta.put("sc_ver_code", verCode);
+        projMeta.put("sc_ver_name", verName);
+        projMeta.put("sketchware_ver", "1");
+        projMeta.put("color_primary", "#FF3F51B5");
+        projMeta.put("color_primary_dark", "#FF303F9F");
+        projMeta.put("color_accent", "#FFFF4081");
+        projMeta.put("color_control_highlight", "#20000000");
+        projMeta.put("color_control_normal", "#FF57708A");
+        projMeta.put("my_sc_reg_dt", String.valueOf(System.currentTimeMillis()));
+        projMeta.put("custom_icon", false);
+        writeEncrypted(new File(myscDir, "project"), new Gson().toJson(projMeta));
+
+        // 6. Merge java/kotlin/res/assets/jniLibs across all modules & selected source sets
+        boolean hasKotlin = false;
+        boolean hasCompose = false;
+        int sourceFilesCopied = 0;
+        int resFilesCopied = 0;
+        int assetFilesCopied = 0;
+        List<File> allLocalLibs = new ArrayList<>();
+        List<File> allJniDirs = new ArrayList<>();
+
+        for (GradleProjectParser.ModuleInfo mod : closure) {
+            progress.onProgress("Copying module " + mod.path + "...");
+            hasKotlin |= mod.usesKotlin;
+            hasCompose |= mod.usesCompose;
+            allLocalLibs.addAll(mod.localLibFiles);
+
+            String modFlavor = (mod == appModule) ? selectedFlavor : "";
+            String modBt = (mod == appModule) ? selectedBuildType : "";
+            List<File> sourceSets = GradleProjectParser.collectSourceSets(mod, modFlavor, modBt);
+            for (File ss : sourceSets) {
+                for (String srcDirName : new String[]{"java", "kotlin"}) {
+                    File srcDir = new File(ss, srcDirName);
+                    if (srcDir.isDirectory()) {
+                        SourceStats st = copySources(srcDir, javaDestRoot);
+                        hasKotlin |= st.hasKt;
+                        hasCompose |= st.hasCompose;
+                        sourceFilesCopied += st.count;
                     }
-                    File out = new File(staging, name);
-                    if (!out.getCanonicalPath().startsWith(canonicalBase)) {
-                        zis.closeEntry();
-                        continue;
-                    }
-                    if (entry.isDirectory()) {
-                        out.mkdirs();
-                    } else {
-                        File parent = out.getParentFile();
-                        if (parent != null && !parent.exists()) parent.mkdirs();
-                        try (FileOutputStream fos = new FileOutputStream(out)) {
-                            int n;
-                            while ((n = zis.read(buf)) > 0) {
-                                fos.write(buf, 0, n);
-                            }
-                        }
-                    }
+                }
+                File resDir = new File(ss, "res");
+                if (resDir.isDirectory()) {
+                    resFilesCopied += copyDirCounting(resDir, resDestRoot);
+                }
+                File assetsDir = new File(ss, "assets");
+                if (assetsDir.isDirectory()) {
+                    assetFilesCopied += copyDirCounting(assetsDir, assetsDestRoot);
+                }
+                File jniDir = new File(ss, "jniLibs");
+                if (jniDir.isDirectory()) {
+                    allJniDirs.add(jniDir);
+                }
+            }
+            allJniDirs.addAll(mod.jniLibDirs);
+        }
+
+        // 7. Save custom AndroidManifest.xml
+        if (!manifestText.isEmpty()) {
+            if (!manifestText.contains("package=\"") && !pkg.isEmpty()) {
+                manifestText = manifestText.replaceFirst("<manifest", "<manifest package=\"" + pkg + "\"");
+            }
+            FileUtil.writeFile(new File(dataDir, "AndroidManifest.xml").getAbsolutePath(), manifestText);
+        }
+
+        // 8. Initialize minimal empty Sketchware data files & AppCompat library
+        FileUtil.writeFile(new File(dataDir, "file").getAbsolutePath(), "");
+        FileUtil.writeFile(new File(dataDir, "logic").getAbsolutePath(), "");
+        FileUtil.writeFile(new File(dataDir, "view").getAbsolutePath(), "");
+        FileUtil.writeFile(new File(dataDir, "resource").getAbsolutePath(), "");
+        FileUtil.writeFile(new File(dataDir, "library").getAbsolutePath(), "{\"compat\":{\"useYn\":\"Y\",\"data\":\"\"}}");
+
+        // 9. Configure ProjectSettings
+        ProjectSettings ps = new ProjectSettings(scId);
+        ps.setValue(ProjectSettings.SETTING_MINIMUM_SDK_VERSION, minSdk);
+        ps.setValue(ProjectSettings.SETTING_TARGET_SDK_VERSION, targetSdk);
+        ps.setValue(ProjectSettings.SETTING_ENABLE_COMPOSE, hasCompose ? "true" : "false");
+
+        // 10. Copy jniLibs + local libs/*.jar/*.aar + resolve Gradle Maven dependencies
+        LocalLibsImporter.ImportReport libReport = new LocalLibsImporter.ImportReport();
+        if (options.copyLocalLibsAndJni) {
+            progress.onProgress("Copying native libs (jniLibs)...");
+            libReport.jniFilesCopied = LocalLibsImporter.copyJniLibs(allJniDirs, scId);
+            LocalLibsImporter.importLocalLibFiles(allLocalLibs, scId, minSdkInt, libReport, progress);
+        }
+        if (options.resolveGradleDeps) {
+            LocalLibsImporter.resolveGradleDependencies(parsed, closure, scId, minSdkInt, libReport, progress);
+        }
+
+        // 11. Optional best-effort visual layout + Java-to-Blocks conversion
+        VisualProjectConverter.ConversionReport convReport = null;
+        if (options.convertVisualBlocks) {
+            progress.onProgress("Converting layouts & Java to visual blocks...");
+            convReport = VisualProjectConverter.convert(activity, scId, resDestRoot, javaDestRoot);
+        }
+
+        // 12. Attach real .git repository to project if JGit clone succeeded
+        boolean gitAttached = false;
+        if (usedRealGit) {
+            progress.onProgress("Attaching Git repository history...");
+            String relMod = computeRelativePath(extractedRoot, appModule.dir);
+            gitAttached = JGitManager.attachRepoToProject(extractedRoot, scId);
+            if (gitAttached) {
+                JGitManager.saveModuleRelativePath(activity, scId, relMod);
+            }
+        }
+
+        // 13. Build clear summary report
+        StringBuilder sb = new StringBuilder();
+        sb.append("App: ").append(appName).append("\n");
+        sb.append("Package: ").append(pkg).append("\n");
+        sb.append("SDK: minSdk ").append(minSdk).append(" / targetSdk ").append(targetSdk).append("\n");
+        sb.append("Version: ").append(verName).append(" (").append(verCode).append(")\n");
+        sb.append("Module: ").append(appModule.path);
+        if (!selectedFlavor.isEmpty()) sb.append("  Flavor: ").append(selectedFlavor);
+        sb.append("  BuildType: ").append(selectedBuildType).append("\n");
+        sb.append("Modules merged: ").append(closure.size()).append("\n");
+        sb.append("Kotlin detected: ").append(hasKotlin ? "Yes (auto-enabled by compiler)" : "No").append("\n");
+        sb.append("Compose detected: ").append(hasCompose ? "Yes (enabled in settings)" : "No").append("\n");
+        sb.append("Git history: ").append(gitAttached ? "Yes (JGit — pull/diff/log/push ready)"
+                : (gitFallbackReason != null ? "No (ZIP fallback: " + gitFallbackReason + ")" : "No (ZIP import)")).append("\n\n");
+
+        sb.append("Files imported:\n");
+        sb.append("  • Java/Kotlin: ").append(sourceFilesCopied).append("\n");
+        sb.append("  • Resources: ").append(resFilesCopied).append("\n");
+        sb.append("  • Assets: ").append(assetFilesCopied).append("\n");
+        sb.append("  • Native libs (.so): ").append(libReport.jniFilesCopied).append("\n");
+        sb.append("  • Local JAR/AAR: ").append(libReport.localJarsAarsImported).append("\n\n");
+
+        sb.append("Dependencies:\n");
+        sb.append("  • Version catalog entries: ").append(parsed.catalog.libraries.size()).append("\n");
+        sb.append("  • Custom Maven repos added: ").append(libReport.mavenReposAdded).append("\n");
+        sb.append("  • BOMs resolved: ").append(libReport.bomsResolved).append("\n");
+        sb.append("  • Maven deps downloaded: ").append(libReport.mavenDepsResolved).append("\n");
+        sb.append("  • Built-in duplicates skipped: ").append(libReport.skippedBuiltIns).append("\n");
+        if (!libReport.failedItems.isEmpty()) {
+            sb.append("  • Unresolved/warnings (").append(libReport.failedItems.size()).append("):\n");
+            int lim = Math.min(10, libReport.failedItems.size());
+            for (int i = 0; i < lim; i++) {
+                sb.append("      - ").append(libReport.failedItems.get(i)).append("\n");
+            }
+            if (libReport.failedItems.size() > lim) {
+                sb.append("      ... and ").append(libReport.failedItems.size() - lim).append(" more\n");
+            }
+        }
+
+        if (convReport != null) {
+            sb.append("\nVisual Conversion (best-effort):\n");
+            sb.append("  • Layouts converted: ").append(convReport.layoutsConverted)
+                    .append(" (").append(convReport.viewBeansCreated).append(" views)\n");
+            sb.append("  • Activities converted: ").append(convReport.activitiesConverted)
+                    .append(" (").append(convReport.blocksCreated).append(" blocks, ")
+                    .append(convReport.moreBlocksCreated).append(" MoreBlocks)\n");
+            if (!convReport.skipped.isEmpty()) {
+                sb.append("  • Skipped (kept as raw code): ").append(convReport.skipped.size()).append("\n");
+            }
+        }
+
+        return new Result(scId, appName, sb.toString());
+    }
+
+    private static int promptChoiceBlocking(Activity activity, String title, String[] options) {
+        final int[] result = new int[]{0};
+        final CountDownLatch latch = new CountDownLatch(1);
+        new Handler(Looper.getMainLooper()).post(() -> {
+            if (activity.isFinishing()) {
+                latch.countDown();
+                return;
+            }
+            new MaterialAlertDialogBuilder(activity)
+                    .setTitle(title)
+                    .setItems(options, (d, which) -> {
+                        result[0] = which;
+                        latch.countDown();
+                    })
+                    .setCancelable(false)
+                    .show();
+        });
+        try {
+            latch.await();
+        } catch (InterruptedException ignored) {
+        }
+        return result[0];
+    }
+
+    private static File downloadGitHubZip(Activity activity, String slug, String branch, String token) throws Exception {
+        List<String> branchesToTry = new ArrayList<>();
+        if (branch != null && !branch.isEmpty()) {
+            branchesToTry.add(branch);
+        } else {
+            branchesToTry.add("main");
+            branchesToTry.add("master");
+        }
+        File tempZip = new File(activity.getCacheDir(), "gh_clone_" + System.currentTimeMillis() + ".zip");
+        String lastErr = "";
+        for (String br : branchesToTry) {
+            String apiZipUrl = "https://api.github.com/repos/" + slug + "/zipball/" + br;
+            String codeloadUrl = "https://codeload.github.com/" + slug + "/zip/refs/heads/" + br;
+            String targetUrl = (token != null && !token.isEmpty()) ? apiZipUrl : codeloadUrl;
+
+            HttpURLConnection conn = (HttpURLConnection) new URL(targetUrl).openConnection();
+            conn.setConnectTimeout(20000);
+            conn.setReadTimeout(60000);
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestProperty("User-Agent", "SketchwarePro-GitImporter/2.0");
+            if (token != null && !token.isEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer " + token);
+                conn.setRequestProperty("Accept", "application/vnd.github+json");
+            }
+            int code = conn.getResponseCode();
+            if (code >= 200 && code < 300) {
+                try (InputStream in = conn.getInputStream();
+                     FileOutputStream fos = new FileOutputStream(tempZip)) {
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = in.read(buf)) > 0) fos.write(buf, 0, n);
+                }
+                if (tempZip.length() > 0) return tempZip;
+            } else {
+                lastErr = "HTTP " + code + " (" + br + ")";
+            }
+        }
+        throw new IllegalStateException("Failed to download repo ZIP: " + lastErr);
+    }
+
+    private static void unzipSafe(File zipFile, File destDir) throws Exception {
+        String canonicalBase = destDir.getCanonicalPath() + File.separator;
+        try (ZipInputStream zis = new ZipInputStream(new FileInputStream(zipFile))) {
+            byte[] buf = new byte[16384];
+            ZipEntry entry;
+            while ((entry = zis.getNextEntry()) != null) {
+                String name = entry.getName().replace('\\', '/');
+                if (name.isEmpty() || name.contains("..")) {
                     zis.closeEntry();
+                    continue;
                 }
-            }
-
-            // 2. Locate src/main directory (supports app/src/main, <repo>/app/src/main, src/main)
-            File srcMain = findSrcMain(staging);
-            if (srcMain == null) {
-                throw new IllegalStateException("No Android module (src/main/) found in archive.");
-            }
-            File moduleDir = srcMain.getParentFile() != null ? srcMain.getParentFile().getParentFile() : staging;
-
-            // 3. Parse AndroidManifest.xml + build.gradle(.kts)
-            File manifestFile = new File(srcMain, "AndroidManifest.xml");
-            String manifestText = manifestFile.exists() ? FileUtil.readFile(manifestFile.getAbsolutePath()) : "";
-
-            File gradleGroovy = moduleDir != null ? new File(moduleDir, "build.gradle") : null;
-            File gradleKts = moduleDir != null ? new File(moduleDir, "build.gradle.kts") : null;
-            String gradleText = "";
-            if (gradleGroovy != null && gradleGroovy.exists()) {
-                gradleText = FileUtil.readFile(gradleGroovy.getAbsolutePath());
-            } else if (gradleKts != null && gradleKts.exists()) {
-                gradleText = FileUtil.readFile(gradleKts.getAbsolutePath());
-            }
-
-            String pkg = extractRegex(gradleText, "applicationId\\s*=\\s*[\"']([^\"']+)[\"']");
-            if (pkg.isEmpty()) pkg = extractRegex(gradleText, "applicationId\\s+[\"']([^\"']+)[\"']");
-            if (pkg.isEmpty()) pkg = extractRegex(gradleText, "namespace\\s*=\\s*[\"']([^\"']+)[\"']");
-            if (pkg.isEmpty()) pkg = extractRegex(gradleText, "namespace\\s+[\"']([^\"']+)[\"']");
-            if (pkg.isEmpty()) pkg = extractRegex(manifestText, "package\\s*=\\s*[\"']([^\"']+)[\"']");
-            if (pkg.isEmpty()) pkg = "com.imported." + sanitizePkgPart(fallbackName);
-
-            String appName = extractRegex(manifestText, "android:label\\s*=\\s*[\"']([^\"'@]+)[\"']");
-            if (appName.isEmpty()) {
-                // Try strings.xml app_name
-                File stringsXml = new File(srcMain, "res/values/strings.xml");
-                if (stringsXml.exists()) {
-                    appName = extractRegex(FileUtil.readFile(stringsXml.getAbsolutePath()),
-                            "<string[^>]*name=[\"']app_name[\"'][^>]*>([^<]+)</string>");
+                File out = new File(destDir, name);
+                if (!out.getCanonicalPath().startsWith(canonicalBase)) {
+                    zis.closeEntry();
+                    continue;
                 }
-            }
-            if (appName.isEmpty()) appName = fallbackName.replaceAll("[-_]+", " ").trim();
-            if (appName.isEmpty()) appName = "Imported App";
-
-            String minSdk = extractRegex(gradleText, "minSdk(?:Version)?\\s*(?:=|\\s)\\s*(\\d+)");
-            if (minSdk.isEmpty()) minSdk = "24";
-            String targetSdk = extractRegex(gradleText, "targetSdk(?:Version)?\\s*(?:=|\\s)\\s*(\\d+)");
-            if (targetSdk.isEmpty()) targetSdk = "34";
-            String verCode = extractRegex(gradleText, "versionCode\\s*(?:=|\\s)\\s*(\\d+)");
-            if (verCode.isEmpty()) verCode = "1";
-            String verName = extractRegex(gradleText, "versionName\\s*(?:=|\\s)\\s*[\"']([^\"']+)[\"']");
-            if (verName.isEmpty()) verName = "1.0";
-
-            // 4. Allocate new Sketchware scId & initialize data/ + mysc/list/
-            String scId = BackupFactory.getNewScId();
-            File baseExt = Environment.getExternalStorageDirectory();
-            File myscDir = new File(baseExt, ".sketchware/mysc/list/" + scId);
-            File dataDir = new File(baseExt, ".sketchware/data/" + scId);
-            File filesDir = new File(dataDir, "files");
-            File javaDestRoot = new File(filesDir, "java");
-            File resDestRoot = new File(filesDir, "resource");
-            File assetsDestRoot = new File(filesDir, "assets");
-            myscDir.mkdirs();
-            javaDestRoot.mkdirs();
-            resDestRoot.mkdirs();
-            assetsDestRoot.mkdirs();
-
-            // Write encrypted Sketchware project metadata
-            HashMap<String, Object> projMeta = new HashMap<>();
-            projMeta.put("sc_id", scId);
-            projMeta.put("my_app_name", appName);
-            projMeta.put("my_ws_name", appName);
-            projMeta.put("my_sc_pkg_name", pkg);
-            projMeta.put("sc_ver_code", verCode);
-            projMeta.put("sc_ver_name", verName);
-            projMeta.put("sketchware_ver", "1");
-            projMeta.put("color_primary", "#FF3F51B5");
-            projMeta.put("color_primary_dark", "#FF303F9F");
-            projMeta.put("color_accent", "#FFFF4081");
-            projMeta.put("color_control_highlight", "#20000000");
-            projMeta.put("color_control_normal", "#FF57708A");
-            projMeta.put("my_sc_reg_dt", String.valueOf(System.currentTimeMillis()));
-            projMeta.put("custom_icon", false);
-            writeEncrypted(new File(myscDir, "project"), new Gson().toJson(projMeta));
-
-            // 5. Copy Java + Kotlin sources into files/java/
-            boolean hasKotlin = false;
-            boolean hasCompose = gradleText.toLowerCase(Locale.US).contains("compose");
-            for (String srcDirName : new String[]{"java", "kotlin"}) {
-                File srcDir = new File(srcMain, srcDirName);
-                if (srcDir.isDirectory()) {
-                    boolean[] flags = copySources(srcDir, javaDestRoot);
-                    if (flags[0]) hasKotlin = true;
-                    if (flags[1]) hasCompose = true;
+                if (entry.isDirectory()) {
+                    out.mkdirs();
+                } else {
+                    if (out.getParentFile() != null) out.getParentFile().mkdirs();
+                    try (FileOutputStream fos = new FileOutputStream(out)) {
+                        int n;
+                        while ((n = zis.read(buf)) > 0) fos.write(buf, 0, n);
+                    }
                 }
+                zis.closeEntry();
             }
-
-            // 6. Copy res/ and assets/
-            File srcRes = new File(srcMain, "res");
-            if (srcRes.isDirectory()) {
-                copyDir(srcRes, resDestRoot);
-            }
-            File srcAssets = new File(srcMain, "assets");
-            if (srcAssets.isDirectory()) {
-                copyDir(srcAssets, assetsDestRoot);
-            }
-
-            // 7. Save custom AndroidManifest.xml into AndroidManifestInjector if present
-            if (!manifestText.isEmpty()) {
-                if (!manifestText.contains("package=\"") && !pkg.isEmpty()) {
-                    manifestText = manifestText.replaceFirst("<manifest", "<manifest package=\"" + pkg + "\"");
-                }
-                File customManifest = new File(dataDir, "AndroidManifest.xml");
-                FileUtil.writeFile(customManifest.getAbsolutePath(), manifestText);
-            }
-
-            // 8. Initialize minimal empty Sketchware data files so DesignActivity opens cleanly
-            FileUtil.writeFile(new File(dataDir, "file").getAbsolutePath(), "");
-            FileUtil.writeFile(new File(dataDir, "logic").getAbsolutePath(), "");
-            FileUtil.writeFile(new File(dataDir, "view").getAbsolutePath(), "");
-            FileUtil.writeFile(new File(dataDir, "resource").getAbsolutePath(), "");
-
-            // Enable AppCompat/Material3 by default
-            String libJson = "{\"compat\":{\"useYn\":\"Y\",\"data\":\"\"}}";
-            FileUtil.writeFile(new File(dataDir, "library").getAbsolutePath(), libJson);
-
-            // 9. Configure ProjectSettings (Kotlin, Compose, minSdk, targetSdk)
-            ProjectSettings ps = new ProjectSettings(scId);
-            ps.setValue(ProjectSettings.SETTING_MINIMUM_SDK_VERSION, minSdk);
-            ps.setValue(ProjectSettings.SETTING_TARGET_SDK_VERSION, targetSdk);
-            ps.setValue(ProjectSettings.SETTING_ENABLE_COMPOSE, hasCompose ? "true" : "false");
-
-            return new Result(scId, appName);
-        } finally {
-            FileUtil.deleteFile(staging.getAbsolutePath());
         }
     }
 
-    private static boolean[] copySources(File srcDir, File destRoot) throws Exception {
-        boolean hasKt = false;
-        boolean hasCompose = false;
+    private static final class SourceStats {
+        boolean hasKt;
+        boolean hasCompose;
+        int count;
+    }
+
+    private static SourceStats copySources(File srcDir, File destRoot) throws Exception {
+        SourceStats stats = new SourceStats();
         File[] list = srcDir.listFiles();
-        if (list == null) return new boolean[]{false, false};
+        if (list == null) return stats;
         for (File f : list) {
             if (f.isDirectory()) {
                 File subDest = new File(destRoot, f.getName());
                 subDest.mkdirs();
-                boolean[] sub = copySources(f, subDest);
-                hasKt |= sub[0];
-                hasCompose |= sub[1];
+                SourceStats sub = copySources(f, subDest);
+                stats.hasKt |= sub.hasKt;
+                stats.hasCompose |= sub.hasCompose;
+                stats.count += sub.count;
             } else {
                 String n = f.getName().toLowerCase(Locale.US);
                 if (n.endsWith(".kt")) {
-                    hasKt = true;
+                    stats.hasKt = true;
                     String content = FileUtil.readFile(f.getAbsolutePath());
                     if (content.contains("@Composable") || content.contains("androidx.compose.")) {
-                        hasCompose = true;
+                        stats.hasCompose = true;
                     }
                 }
                 copyFile(f, new File(destRoot, f.getName()));
+                stats.count++;
             }
         }
-        return new boolean[]{hasKt, hasCompose};
+        return stats;
     }
 
-    private static File findSrcMain(File root) {
-        // Check standard locations first
-        File direct = new File(root, "app/src/main");
-        if (direct.isDirectory()) return direct;
-        File directSrc = new File(root, "src/main");
-        if (directSrc.isDirectory()) return directSrc;
-
-        // Check 1-2 levels deep (GitHub zipballs wrap in <repo>-<sha>/...)
-        File[] children = root.listFiles();
-        if (children != null) {
-            for (File c : children) {
-                if (!c.isDirectory()) continue;
-                File appMain = new File(c, "app/src/main");
-                if (appMain.isDirectory()) return appMain;
-                File modMain = new File(c, "src/main");
-                if (modMain.isDirectory()) return modMain;
-                File[] grand = c.listFiles();
-                if (grand != null) {
-                    for (File g : grand) {
-                        if (g.isDirectory()) {
-                            File gm = new File(g, "src/main");
-                            if (gm.isDirectory()) return gm;
-                        }
-                    }
-                }
+    private static int copyDirCounting(File src, File dst) throws Exception {
+        if (!src.isDirectory()) return 0;
+        if (!dst.exists()) dst.mkdirs();
+        File[] children = src.listFiles();
+        if (children == null) return 0;
+        int count = 0;
+        for (File c : children) {
+            if (c.isDirectory()) {
+                count += copyDirCounting(c, new File(dst, c.getName()));
+            } else {
+                copyFile(c, new File(dst, c.getName()));
+                count++;
             }
         }
-        return null;
+        return count;
+    }
+
+    private static void copyFile(File src, File dst) throws Exception {
+        File p = dst.getParentFile();
+        if (p != null && !p.exists()) p.mkdirs();
+        try (FileInputStream in = new FileInputStream(src); FileOutputStream out = new FileOutputStream(dst)) {
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        }
+    }
+
+    private static String computeRelativePath(File root, File child) {
+        try {
+            String r = root.getCanonicalPath();
+            String c = child.getCanonicalPath();
+            if (c.startsWith(r)) {
+                String rel = c.substring(r.length()).replace('\\', '/');
+                if (rel.startsWith("/")) rel = rel.substring(1);
+                return rel;
+            }
+        } catch (Exception ignored) {
+        }
+        return "app";
+    }
+
+    private static String inferRepoName(String raw) {
+        String s = raw.trim();
+        if (s.endsWith("/")) s = s.substring(0, s.length() - 1);
+        if (s.endsWith(".git")) s = s.substring(0, s.length() - 4);
+        int idx = s.lastIndexOf('/');
+        return idx >= 0 && idx + 1 < s.length() ? s.substring(idx + 1) : "ImportedApp";
     }
 
     private static String parseGitHubSlug(String raw) {
@@ -492,28 +804,28 @@ public final class AndroidStudioProjectImporter {
         return clean.isEmpty() ? "app" : clean;
     }
 
-    private static void copyDir(File src, File dst) throws Exception {
-        if (!src.isDirectory()) return;
-        if (!dst.exists()) dst.mkdirs();
-        File[] children = src.listFiles();
-        if (children == null) return;
-        for (File c : children) {
-            if (c.isDirectory()) {
-                copyDir(c, new File(dst, c.getName()));
-            } else {
-                copyFile(c, new File(dst, c.getName()));
-            }
-        }
+    private static void updateMsg(Handler main, Activity activity, AlertDialog dlg, String msg) {
+        main.post(() -> {
+            if (!activity.isFinishing() && dlg.isShowing()) dlg.setMessage(msg);
+        });
     }
 
-    private static void copyFile(File src, File dst) throws Exception {
-        File p = dst.getParentFile();
-        if (p != null && !p.exists()) p.mkdirs();
-        try (FileInputStream in = new FileInputStream(src); FileOutputStream out = new FileOutputStream(dst)) {
-            byte[] buf = new byte[16384];
-            int n;
-            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-        }
+    private static void showSummaryDialog(Activity activity, String title, String summary) {
+        if (activity.isFinishing()) return;
+        ScrollView sv = new ScrollView(activity);
+        TextView tv = new TextView(activity);
+        int pad = dp(activity, 16);
+        tv.setPadding(pad, pad, pad, pad);
+        tv.setTypeface(Typeface.MONOSPACE);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        tv.setTextIsSelectable(true);
+        tv.setText(summary);
+        sv.addView(tv);
+        new MaterialAlertDialogBuilder(activity)
+                .setTitle(title)
+                .setView(sv)
+                .setPositiveButton("Done", null)
+                .show();
     }
 
     private static boolean writeEncrypted(File file, String content) {

@@ -104,6 +104,7 @@ dependencies {
     implementation libs.apksig
     implementation libs.conscrypt.android
     implementation libs.androidsvg
+    implementation libs.jgit
 
     implementation libs.asm
     implementation libs.stringfog.core
