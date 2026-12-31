@@ -5,6 +5,18 @@ dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
         google()
+        exclusiveContent {
+            forRepository {
+                maven { url = uri("https://jitpack.io") }
+            }
+            filter {
+                includeGroupByRegex("com\\.github\\.Iyxan23.*")
+                includeGroupByRegex("com\\.github\\.PranavPurwar.*")
+                includeGroupByRegex("com\\.github\\.Cosmic-(?i)ide.*")
+                includeGroupByRegex("com\\.github\\.topjohnwu\\.libsu.*")
+                includeGroupByRegex("com\\.github\\.MuntashirAkon.*")
+            }
+        }
         maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }
         mavenCentral()
         maven { url = uri("https://jitpack.io") }
