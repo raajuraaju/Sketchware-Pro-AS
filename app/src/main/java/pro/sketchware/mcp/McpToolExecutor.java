@@ -916,11 +916,13 @@ public final class McpToolExecutor {
 
     private static JsonObject getBuildLogs(String scId) {
         String debugTxt = FileUtil.getExternalStorageDir() + "/.sketchware/debug.txt";
+        String compileLog = FilePathUtil.getLastCompileLogPath(scId);
         String shrinkerErr = FileUtil.getExternalStorageDir() + "/.sketchware/data/" + scId + "/shrinker_error.log";
         Map<String, Object> res = new LinkedHashMap<>();
+        res.put("compile_log", FileUtil.isExistFile(compileLog) ? tailText(FileUtil.readFile(compileLog), 16000) : "");
         res.put("debug_log", FileUtil.isExistFile(debugTxt) ? tailText(FileUtil.readFile(debugTxt), 8000) : "");
         res.put("shrinker_error_log", FileUtil.isExistFile(shrinkerErr) ? FileUtil.readFile(shrinkerErr) : "");
-        McpActionLog.record(scId, "get_build_logs", "Read build & shrinker logs", null, true, null);
+        McpActionLog.record(scId, "get_build_logs", "Read compile, debug & shrinker logs", null, true, null);
         return toolTextResult(GSON.toJson(res), false);
     }
 

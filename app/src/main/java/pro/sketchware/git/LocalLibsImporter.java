@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
@@ -100,6 +101,9 @@ public final class LocalLibsImporter {
         public int bomsResolved;
         public int mavenDepsResolved;
         public int skippedBuiltIns;
+        public int composeSkippedOffline;
+        public int duplicatesRemoved;
+        public boolean cancelledEarly;
         public final List<String> resolvedNames = new ArrayList<>();
         public final List<String> failedItems = new ArrayList<>();
     }
@@ -204,6 +208,19 @@ public final class LocalLibsImporter {
             ImportReport report,
             ProgressListener listener
     ) {
+        resolveGradleDependencies(project, modules, scId, minSdk, false, null, report, listener);
+    }
+
+    public static void resolveGradleDependencies(
+            GradleProjectParser.ParsedProject project,
+            List<GradleProjectParser.ModuleInfo> modules,
+            String scId,
+            int minSdk,
+            boolean skipComposeManaged,
+            AtomicBoolean cancelFlag,
+            ImportReport report,
+            ProgressListener listener
+    ) {
         if (project == null || modules == null || modules.isEmpty()) return;
 
         // 1. Register custom Maven repositories (HTTPS only)
@@ -234,6 +251,13 @@ public final class LocalLibsImporter {
         // 3. Resolve BOM managed versions
         Map<String, String> bomManagedVersions = new HashMap<>();
         for (GradleProjectParser.DependencyCoord bom : boms) {
+            if (cancelFlag != null && cancelFlag.get()) {
+                report.cancelledEarly = true;
+                break;
+            }
+            if (skipComposeManaged && "androidx.compose:compose-bom".equals(bom.groupArtifact())) {
+                continue;
+            }
             if (listener != null) listener.onProgress("Reading BOM: " + bom.toNotation());
             Map<String, String> managed = fetchBomManagedVersions(bom, repoUrls);
             if (!managed.isEmpty()) {
@@ -252,11 +276,20 @@ public final class LocalLibsImporter {
 
         for (GradleProjectParser.DependencyCoord d : depsByGa.values()) {
             idx++;
+            if (cancelFlag != null && cancelFlag.get()) {
+                report.cancelledEarly = true;
+                break;
+            }
             String ga = d.groupArtifact();
             if (BUILT_IN_SKIP_GA.contains(ga)) {
                 report.skippedBuiltIns++;
                 continue;
             }
+            if (skipComposeManaged && isProvidedByComposePack(d.group, d.artifact)) {
+                report.composeSkippedOffline++;
+                continue;
+            }
+
             String version = d.version;
             if ((version.isEmpty() || version.contains("$")) && bomManagedVersions.containsKey(ga)) {
                 version = bomManagedVersions.get(ga);
@@ -266,13 +299,26 @@ public final class LocalLibsImporter {
                 continue;
             }
 
+            final int curIdx = idx;
+            final String prefix = "Dependency " + curIdx + "/" + total + " (" + d.artifact + ":" + version + ")\n";
             if (listener != null) {
-                listener.onProgress("Resolving dependency " + idx + "/" + total + ": " + ga + ":" + version);
+                listener.onProgress(prefix + "Resolving...");
             }
 
             try {
                 final List<String> resolvedForDep = Collections.synchronizedList(new ArrayList<>());
                 final String[] errorHolder = new String[1];
+                final String rootDirName = d.artifact + "-v" + version + "-api" + minSdk;
+
+                // Fast path: reuse already cached & dexed library folder if present
+                File cachedDir = new File(getLocalLibsRoot(), rootDirName);
+                if (cachedDir.isDirectory() && new File(cachedDir, "classes.dex").isFile()) {
+                    writeCoordTag(cachedDir, ga);
+                    toEnable.add(rootDirName);
+                    report.mavenDepsResolved++;
+                    continue;
+                }
+
                 DependencyResolver resolver = new DependencyResolver(
                         d.group,
                         d.artifact,
@@ -281,12 +327,43 @@ public final class LocalLibsImporter {
                         buildSettings,
                         minSdk
                 );
-                String rootDirName = d.artifact + "-v" + version + "-api" + minSdk;
                 resolver.resolveDependency(new DependencyResolver.DependencyResolverCallback() {
+                    @Override
+                    public void onDownloadStart(Artifact artifact) {
+                        if (listener != null) {
+                            listener.onProgress(prefix + "Downloading " + artifact.getArtifactId() + "-" + artifact.getVersion() + "...");
+                        }
+                    }
+
+                    @Override
+                    public void onResolving(Artifact artifact, Artifact dependency) {
+                        if (listener != null) {
+                            listener.onProgress(prefix + "Resolving " + dependency.getArtifactId() + "...");
+                        }
+                    }
+
+                    @Override
+                    public void unzipping(Artifact artifact) {
+                        if (listener != null) {
+                            listener.onProgress(prefix + "Unzipping " + artifact.getArtifactId() + "...");
+                        }
+                    }
+
+                    @Override
+                    public void dexing(Artifact artifact) {
+                        if (listener != null) {
+                            listener.onProgress(prefix + "Dexing (D8) " + artifact.getArtifactId() + "...");
+                        }
+                    }
+
                     @Override
                     public void onTaskCompleted(List<String> artifacts) {
                         resolvedForDep.add(rootDirName);
-                        if (artifacts != null) resolvedForDep.addAll(artifacts);
+                        if (artifacts != null) {
+                            for (String name : artifacts) {
+                                resolvedForDep.add(name);
+                            }
+                        }
                     }
 
                     @Override
@@ -309,6 +386,7 @@ public final class LocalLibsImporter {
                     report.failedItems.add(ga + ":" + version + " — " + errorHolder[0]);
                 } else {
                     if (new File(getLocalLibsRoot(), rootDirName).isDirectory()) {
+                        writeCoordTag(new File(getLocalLibsRoot(), rootDirName), ga);
                         resolvedForDep.add(rootDirName);
                     }
                     toEnable.addAll(resolvedForDep);
@@ -322,6 +400,26 @@ public final class LocalLibsImporter {
         if (!toEnable.isEmpty()) {
             enableLocalLibraries(scId, toEnable);
             report.resolvedNames.addAll(toEnable);
+        }
+        report.duplicatesRemoved = deduplicateProjectLocalLibraries(scId);
+    }
+
+    private static boolean isProvidedByComposePack(String group, String artifact) {
+        if (group == null) return false;
+        if (group.startsWith("androidx.compose.")) {
+            // material3.adaptive is NOT in standard compose.zip, so allow downloading adaptive!*
+            return !group.startsWith("androidx.compose.material3.adaptive");
+        }
+        return "androidx.activity".equals(group) && "activity-compose".equals(artifact);
+    }
+
+    private static void writeCoordTag(File libDir, String groupArtifact) {
+        try {
+            File tag = new File(libDir, ".coord");
+            if (!tag.isFile()) {
+                FileUtil.writeFile(tag.getAbsolutePath(), groupArtifact);
+            }
+        } catch (Exception ignored) {
         }
     }
 
@@ -483,6 +581,110 @@ public final class LocalLibsImporter {
             if (cfgFile.getParentFile() != null) cfgFile.getParentFile().mkdirs();
             FileUtil.writeFile(configPath, GSON.toJson(list));
         }
+    }
+
+    /**
+     * Deduplicates enabled local libraries in {@code local_library} by {@code group:artifact}
+     * (from {@code .coord}) or {@code packageName::baseArtifact} so distinct libraries with the
+     * same artifact name (e.g. {@code core}) never overwrite each other, while preferring stable
+     * highest versions over alpha/beta/rc pre-releases.
+     */
+    public static int deduplicateProjectLocalLibraries(String scId) {
+        try {
+            FilePathUtil fpu = new FilePathUtil();
+            String configPath = fpu.getPathLocalLibrary(scId);
+            ManageLocalLibrary mll = new ManageLocalLibrary(scId);
+            ArrayList<HashMap<String, Object>> list = new ArrayList<>(mll.list);
+            if (list.size() <= 1) return 0;
+
+            File root = getLocalLibsRoot();
+            Map<String, HashMap<String, Object>> bestByKey = new LinkedHashMap<>();
+            Map<String, String> bestVerByKey = new HashMap<>();
+            int removed = 0;
+
+            for (HashMap<String, Object> item : list) {
+                Object nameObj = item.get("name");
+                if (nameObj == null) continue;
+                String name = nameObj.toString();
+
+                // Extract base artifact name and version from "<artifact>-v<ver>-api<sdk>"
+                Matcher m = Pattern.compile("^(.+?)-v([0-9][^\\s]*?)-api\\d+$").matcher(name);
+                if (!m.matches()) {
+                    // Non-standard name (e.g. bundled compose.zip folder) — keep as-is
+                    bestByKey.put("raw::" + name, item);
+                    continue;
+                }
+                String baseArtifact = m.group(1);
+                String version = m.group(2);
+
+                String key = null;
+                File coordFile = new File(new File(root, name), ".coord");
+                if (coordFile.isFile()) {
+                    String coord = FileUtil.readFile(coordFile.getAbsolutePath()).trim();
+                    if (!coord.isEmpty()) key = "coord::" + coord;
+                }
+                if (key == null) {
+                    Object pkgObj = item.get("packageName");
+                    String pkg = pkgObj != null ? pkgObj.toString().trim() : "";
+                    key = pkg.isEmpty() ? "art::" + baseArtifact : "pkg::" + pkg + "::" + baseArtifact;
+                }
+
+                if (!bestByKey.containsKey(key)) {
+                    bestByKey.put(key, item);
+                    bestVerByKey.put(key, version);
+                } else {
+                    removed++;
+                    String prevVer = bestVerByKey.get(key);
+                    if (compareVersionsPreferStable(version, prevVer) > 0) {
+                        bestByKey.put(key, item);
+                        bestVerByKey.put(key, version);
+                    }
+                }
+            }
+
+            if (removed > 0) {
+                File cfgFile = new File(configPath);
+                if (cfgFile.getParentFile() != null) cfgFile.getParentFile().mkdirs();
+                FileUtil.writeFile(configPath, GSON.toJson(new ArrayList<>(bestByKey.values())));
+            }
+            return removed;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    private static int compareVersionsPreferStable(String a, String b) {
+        boolean aPre = isPreRelease(a);
+        boolean bPre = isPreRelease(b);
+        if (aPre != bPre) return aPre ? -1 : 1;
+
+        List<Integer> aNums = extractNums(a);
+        List<Integer> bNums = extractNums(b);
+        int len = Math.max(aNums.size(), bNums.size());
+        for (int i = 0; i < len; i++) {
+            int av = i < aNums.size() ? aNums.get(i) : 0;
+            int bv = i < bNums.size() ? bNums.get(i) : 0;
+            if (av != bv) return Integer.compare(av, bv);
+        }
+        return a.compareTo(b);
+    }
+
+    private static boolean isPreRelease(String v) {
+        String lower = v.toLowerCase(Locale.US);
+        return lower.contains("alpha") || lower.contains("beta") || lower.contains("rc")
+                || lower.contains("dev") || lower.contains("snapshot");
+    }
+
+    private static List<Integer> extractNums(String v) {
+        List<Integer> nums = new ArrayList<>();
+        Matcher m = Pattern.compile("\\d+").matcher(v);
+        while (m.find()) {
+            try {
+                nums.add(Integer.parseInt(m.group()));
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return nums;
     }
 
     private static void runD8(Path jarFile, int minSdk, List<Path> classpath) throws Exception {
