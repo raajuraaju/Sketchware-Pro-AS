@@ -66,6 +66,23 @@ public final class GradleProjectParser {
         }
     }
 
+    public static final class BuildConfigField {
+        public final String type;
+        public final String name;
+        public final String value;
+
+        public BuildConfigField(String type, String name, String value) {
+            this.type = type != null ? type.trim() : "String";
+            this.name = name != null ? name.trim() : "";
+            this.value = value != null ? value.trim() : "";
+        }
+
+        @Override
+        public String toString() {
+            return type + " " + name + " = " + value;
+        }
+    }
+
     public static final class ModuleInfo {
         public final String path; // e.g. ":app", ":core:ui"
         public final File dir;
@@ -75,6 +92,7 @@ public final class GradleProjectParser {
         public final boolean isLibrary;
         public final boolean usesKotlin;
         public final boolean usesCompose;
+        public final boolean hasBuildConfig;
         public final String namespace;
         public final String applicationId;
         public final String minSdk;
@@ -88,6 +106,8 @@ public final class GradleProjectParser {
         public final List<String> projectDependencies; // e.g. ":core"
         public final List<DependencyCoord> dependencies;
         public final List<DependencyCoord> boms;
+        public final List<BuildConfigField> buildConfigFields;
+        public final List<String> kotlinOptIns;
         public final List<File> localLibFiles; // *.jar, *.aar in module/libs/
         public final List<File> jniLibDirs; // src/main/jniLibs etc.
 
@@ -100,6 +120,7 @@ public final class GradleProjectParser {
                 boolean isLibrary,
                 boolean usesKotlin,
                 boolean usesCompose,
+                boolean hasBuildConfig,
                 String namespace,
                 String applicationId,
                 String minSdk,
@@ -113,6 +134,8 @@ public final class GradleProjectParser {
                 List<String> projectDependencies,
                 List<DependencyCoord> dependencies,
                 List<DependencyCoord> boms,
+                List<BuildConfigField> buildConfigFields,
+                List<String> kotlinOptIns,
                 List<File> localLibFiles,
                 List<File> jniLibDirs
         ) {
@@ -124,6 +147,7 @@ public final class GradleProjectParser {
             this.isLibrary = isLibrary;
             this.usesKotlin = usesKotlin;
             this.usesCompose = usesCompose;
+            this.hasBuildConfig = hasBuildConfig;
             this.namespace = namespace;
             this.applicationId = applicationId;
             this.minSdk = minSdk;
@@ -137,6 +161,8 @@ public final class GradleProjectParser {
             this.projectDependencies = projectDependencies;
             this.dependencies = dependencies;
             this.boms = boms;
+            this.buildConfigFields = buildConfigFields;
+            this.kotlinOptIns = kotlinOptIns;
             this.localLibFiles = localLibFiles;
             this.jniLibDirs = jniLibDirs;
         }
@@ -381,8 +407,17 @@ public final class GradleProjectParser {
         String minSdk = resolveSdkField(stripped, "minSdk(?:Version)?", localVars, catalog);
         String targetSdk = resolveSdkField(stripped, "targetSdk(?:Version)?", localVars, catalog);
         String compileSdk = resolveSdkField(stripped, "compileSdk(?:Version)?", localVars, catalog);
+        if (compileSdk.isEmpty()) {
+            // AGP 9 DSL: compileSdk { version = release(37) { minorApiLevel = 2 } }
+            compileSdk = matchGroup(stripped, "\\bcompileSdk\\s*\\{[^}]*\\brelease\\s*\\(\\s*(\\d+)\\s*\\)");
+        }
         String versionCode = resolveSdkField(stripped, "versionCode", localVars, catalog);
         String versionName = resolveField(stripped, "versionName", localVars, catalog);
+
+        boolean hasBuildConfig = Pattern.compile("\\bbuildConfig\\s*(?:=|\\s)\\s*true\\b").matcher(stripped).find();
+        List<BuildConfigField> buildConfigFields = parseBuildConfigFields(stripped, namespace, localVars, catalog);
+        if (!buildConfigFields.isEmpty()) hasBuildConfig = true;
+        List<String> kotlinOptIns = parseKotlinOptIns(stripped);
 
         // Also check AndroidManifest.xml fallback
         File manifest = new File(srcMain, "AndroidManifest.xml");
@@ -448,6 +483,7 @@ public final class GradleProjectParser {
                 isLibrary,
                 usesKotlin,
                 usesCompose,
+                hasBuildConfig,
                 namespace,
                 applicationId,
                 minSdk,
@@ -461,6 +497,8 @@ public final class GradleProjectParser {
                 projectDeps,
                 deps,
                 boms,
+                buildConfigFields,
+                kotlinOptIns,
                 localLibFiles,
                 jniDirs
         );
@@ -488,14 +526,32 @@ public final class GradleProjectParser {
 
         Set<String> seenDeps = new LinkedHashSet<>();
         Set<String> seenBoms = new LinkedHashSet<>();
+        Pattern bomVarDecl = Pattern.compile("(?m)^\\s*(?:def|val|var)\\s+([a-zA-Z_][a-zA-Z0-9_]*)\\s*=\\s*(?:enforcedPlatform|platform)\\s*\\(\\s*[\"']([^\"':\\s]+):([^\"':\\s]+):([^\"'\\s]+)[\"']\\s*\\)");
 
         for (String block : depBlocks) {
+            // Collect local BOM variables: def composeBom = platform('androidx.compose:compose-bom:2026.12.00')
+            Map<String, DependencyCoord> bomVars = new LinkedHashMap<>();
+            Matcher bvm = bomVarDecl.matcher(block);
+            while (bvm.find()) {
+                String g = interpolate(bvm.group(2), vars, catalog);
+                String a = interpolate(bvm.group(3), vars, catalog);
+                String v = interpolate(bvm.group(4), vars, catalog);
+                bomVars.put(bvm.group(1), new DependencyCoord("implementation", g, a, v, true));
+            }
+
             // Track multi-line braces minimally per statement
             Matcher m = cfgLine.matcher(block);
             while (m.find()) {
                 String cfg = m.group(1);
                 String expr = (m.group(2) != null ? m.group(2) : m.group(3)).trim();
                 if (expr.contains("fileTree") || expr.startsWith("files(") || expr.startsWith("files ")) {
+                    continue;
+                }
+
+                // 0. Variable reference to a previously declared platform(...) BOM
+                if (bomVars.containsKey(expr)) {
+                    DependencyCoord b = bomVars.get(expr);
+                    addCoord(cfg, b.group, b.artifact, b.version, true, deps, boms, seenDeps, seenBoms);
                     continue;
                 }
 
@@ -563,6 +619,51 @@ public final class GradleProjectParser {
                 }
             }
         }
+    }
+
+    private static List<BuildConfigField> parseBuildConfigFields(
+            String strippedGradle,
+            String namespace,
+            Map<String, String> vars,
+            VersionCatalog catalog
+    ) {
+        Map<String, BuildConfigField> byName = new LinkedHashMap<>();
+        // Only pull from defaultConfig so debug/release overrides don't duplicate
+        List<String> blocks = extractBlocks(strippedGradle, "defaultConfig");
+        if (blocks.isEmpty()) blocks = Collections.singletonList(strippedGradle);
+        Pattern p = Pattern.compile(
+                "\\bbuildConfigField\\s*\\(?\\s*[\"']([^\"']+)[\"']\\s*,\\s*[\"']([^\"']+)[\"']\\s*,\\s*(?:\"((?:\\\\.|[^\"\\\\])*)\"|'((?:\\\\.|[^'\\\\])*)')\\s*\\)?"
+        );
+        for (String block : blocks) {
+            Matcher m = p.matcher(block);
+            while (m.find()) {
+                String type = m.group(1).trim();
+                String name = m.group(2).trim();
+                String rawVal = (m.group(3) != null ? m.group(3) : m.group(4)).trim();
+                if (!namespace.isEmpty()) {
+                    rawVal = rawVal.replace("${android.namespace}", namespace)
+                            .replace("$android.namespace", namespace)
+                            .replace("${namespace}", namespace)
+                            .replace("$namespace", namespace);
+                }
+                rawVal = interpolate(rawVal, vars, catalog);
+                // Unescape \" -> " for Java literal emission
+                rawVal = rawVal.replace("\\\"", "\"");
+                if (!name.isEmpty()) {
+                    byName.put(name, new BuildConfigField(type, name, rawVal));
+                }
+            }
+        }
+        return new ArrayList<>(byName.values());
+    }
+
+    private static List<String> parseKotlinOptIns(String strippedGradle) {
+        Set<String> optIns = new LinkedHashSet<>();
+        Matcher m1 = Pattern.compile("-X?opt-in=([a-zA-Z0-9_.]+)").matcher(strippedGradle);
+        while (m1.find()) optIns.add(m1.group(1).trim());
+        Matcher m2 = Pattern.compile("optIn\\s*\\.\\s*add\\s*\\(\\s*[\"']([a-zA-Z0-9_.]+)[\"']\\s*\\)").matcher(strippedGradle);
+        while (m2.find()) optIns.add(m2.group(1).trim());
+        return new ArrayList<>(optIns);
     }
 
     private static void addCoord(

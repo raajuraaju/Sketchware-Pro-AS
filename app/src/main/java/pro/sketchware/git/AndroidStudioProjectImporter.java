@@ -532,7 +532,7 @@ public final class AndroidStudioProjectImporter {
         FileUtil.writeFile(new File(dataDir, "resource").getAbsolutePath(), "");
         FileUtil.writeFile(new File(dataDir, "library").getAbsolutePath(), "{\"compat\":{\"useYn\":\"Y\",\"data\":\"\"}}");
 
-        // 9. Configure ProjectSettings & BuildSettings (JVM target!)
+        // 9. Configure ProjectSettings & BuildSettings (JVM target + Kotlin opt-ins!)
         String targetJavaVer = (appModule.javaVersion != null && !appModule.javaVersion.isEmpty())
                 ? appModule.javaVersion
                 : ((hasKotlin || hasCompose) ? BuildSettings.SETTING_JAVA_VERSION_11 : BuildSettings.SETTING_JAVA_VERSION_1_8);
@@ -540,18 +540,44 @@ public final class AndroidStudioProjectImporter {
             targetJavaVer = BuildSettings.SETTING_JAVA_VERSION_11;
         }
 
+        // Collect all Kotlin opt-ins across included modules
+        List<String> allOptIns = new ArrayList<>();
+        for (GradleProjectParser.ModuleInfo mod : closure) {
+            for (String opt : mod.kotlinOptIns) {
+                if (!allOptIns.contains(opt)) allOptIns.add(opt);
+            }
+        }
+
         ProjectSettings ps = new ProjectSettings(scId);
         ps.setValue(ProjectSettings.SETTING_MINIMUM_SDK_VERSION, minSdk);
         ps.setValue(ProjectSettings.SETTING_TARGET_SDK_VERSION, targetSdk);
         ps.setValue(ProjectSettings.SETTING_ENABLE_COMPOSE, hasCompose ? "true" : "false");
+        if (!allOptIns.isEmpty()) {
+            ps.setValue("kotlin_opt_ins", String.join(",", allOptIns));
+        }
 
         BuildSettings bs = new BuildSettings(scId);
         bs.setValue(BuildSettings.SETTING_JAVA_VERSION, targetJavaVer);
 
-        // 10. If Compose project, install bundled offline Compose pack (includes Material3 + compiler plugin) FIRST
+        // 9b. Generate BuildConfig.java if project enables buildConfig / declares buildConfigField
+        boolean buildConfigGenerated = false;
+        if (appModule.hasBuildConfig || !appModule.buildConfigFields.isEmpty()) {
+            buildConfigGenerated = generateBuildConfig(
+                    javaDestRoot,
+                    !appModule.namespace.isEmpty() ? appModule.namespace : pkg,
+                    pkg,
+                    selectedBuildType,
+                    verCode,
+                    verName,
+                    appModule.buildConfigFields
+            );
+        }
+
+        // 10. Compose setup: use bundled offline compose.zip ONLY if project doesn't declare a newer Compose BOM
+        boolean newerComposeBom = hasCompose && LocalLibsImporter.hasNewerComposeBom(closure);
         boolean composePackReady = false;
         String composePackMsg = "";
-        if (hasCompose) {
+        if (hasCompose && !newerComposeBom) {
             progress.onProgress("Setting up Jetpack Compose pack (Material3 + compiler plugin)...");
             CountDownLatch composeLatch = new CountDownLatch(1);
             boolean[] okHolder = new boolean[]{false};
@@ -575,6 +601,8 @@ public final class AndroidStudioProjectImporter {
             }
             composePackReady = okHolder[0];
             composePackMsg = msgHolder[0];
+        } else if (newerComposeBom) {
+            composePackMsg = "Using newer Maven Compose BOM (skipped older bundled 1.7.6 pack)";
         }
 
         // 11. Copy jniLibs + local libs/*.jar/*.aar + resolve Gradle Maven dependencies
@@ -609,10 +637,12 @@ public final class AndroidStudioProjectImporter {
         }
 
         // 14. Build clear summary report
+        String compileSdkLabel = !appModule.compileSdk.isEmpty() ? appModule.compileSdk : targetSdk;
         StringBuilder sb = new StringBuilder();
         sb.append("App: ").append(appName).append("\n");
         sb.append("Package: ").append(pkg).append("\n");
-        sb.append("SDK: minSdk ").append(minSdk).append(" / targetSdk ").append(targetSdk).append("\n");
+        sb.append("SDK: minSdk ").append(minSdk).append(" / targetSdk ").append(targetSdk)
+                .append(" / compileSdk ").append(compileSdkLabel).append("\n");
         sb.append("JVM target: ").append(targetJavaVer).append("\n");
         sb.append("Version: ").append(verName).append(" (").append(verCode).append(")\n");
         sb.append("Module: ").append(appModule.path);
@@ -620,6 +650,7 @@ public final class AndroidStudioProjectImporter {
         sb.append("  BuildType: ").append(selectedBuildType).append("\n");
         sb.append("Modules merged: ").append(closure.size()).append("\n");
         sb.append("Custom manifest saved: ").append(manifestSaved ? "Yes" : "No").append("\n");
+        sb.append("BuildConfig.java generated: ").append(buildConfigGenerated ? "Yes" : "No").append("\n");
         sb.append("Kotlin detected: ").append(hasKotlin ? "Yes (auto-enabled by compiler)" : "No").append("\n");
         sb.append("Compose detected: ").append(hasCompose ? "Yes" : "No");
         if (hasCompose && !composePackMsg.isEmpty()) {
@@ -658,15 +689,15 @@ public final class AndroidStudioProjectImporter {
             }
         }
 
-        int targetSdkInt = 34;
+        int maxSdkInt = 34;
         try {
-            targetSdkInt = Integer.parseInt(targetSdk);
+            maxSdkInt = Integer.parseInt(compileSdkLabel);
         } catch (NumberFormatException ignored) {
         }
-        if (targetSdkInt >= 35) {
-            sb.append("\nTip: This project targets API ").append(targetSdkInt)
+        if (maxSdkInt >= 35) {
+            sb.append("\nTip: This project compiles against API ").append(maxSdkInt)
                     .append(". If compilation reports missing newer Android SDK symbols, set an API ")
-                    .append(targetSdkInt).append(" android.jar in Build Settings → Custom android.jar.\n");
+                    .append(maxSdkInt).append(" android.jar in Build Settings → Custom android.jar.\n");
         }
 
         if (convReport != null) {
@@ -682,6 +713,61 @@ public final class AndroidStudioProjectImporter {
         }
 
         return new Result(scId, appName, sb.toString());
+    }
+
+    private static boolean generateBuildConfig(
+            File javaDestRoot,
+            String pkg,
+            String appId,
+            String buildType,
+            String verCode,
+            String verName,
+            List<GradleProjectParser.BuildConfigField> fields
+    ) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        try {
+            File pkgDir = new File(javaDestRoot, pkg.replace('.', File.separatorChar));
+            pkgDir.mkdirs();
+            File target = new File(pkgDir, "BuildConfig.java");
+
+            boolean isDebug = "debug".equalsIgnoreCase(buildType);
+            int codeInt = 1;
+            try {
+                codeInt = Integer.parseInt(verCode);
+            } catch (NumberFormatException ignored) {
+            }
+
+            StringBuilder java = new StringBuilder();
+            java.append("package ").append(pkg).append(";\n\n");
+            java.append("public final class BuildConfig {\n");
+            java.append("    public static final boolean DEBUG = ").append(isDebug).append(";\n");
+            java.append("    public static final String APPLICATION_ID = \"").append(escapeJava(appId)).append("\";\n");
+            java.append("    public static final String BUILD_TYPE = \"").append(escapeJava(buildType)).append("\";\n");
+            java.append("    public static final int VERSION_CODE = ").append(codeInt).append(";\n");
+            java.append("    public static final String VERSION_NAME = \"").append(escapeJava(verName)).append("\";\n");
+
+            if (fields != null) {
+                for (GradleProjectParser.BuildConfigField f : fields) {
+                    if (f.name.isEmpty()) continue;
+                    String val = f.value;
+                    if ("String".equals(f.type) && !(val.startsWith("\"") && val.endsWith("\""))) {
+                        val = "\"" + escapeJava(val) + "\"";
+                    }
+                    java.append("    public static final ").append(f.type).append(" ")
+                            .append(f.name).append(" = ").append(val).append(";\n");
+                }
+            }
+            java.append("}\n");
+            FileUtil.writeFile(target.getAbsolutePath(), java.toString());
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static String escapeJava(String s) {
+        if (s == null) return "";
+        return s.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 
     private static int promptChoiceBlocking(Activity activity, String title, String[] options) {

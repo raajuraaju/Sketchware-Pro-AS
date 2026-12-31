@@ -96,6 +96,10 @@ class KotlinCompiler(
             if (plugins.isNotEmpty()) {
                 pluginClasspaths = plugins.map(File::getAbsolutePath).toTypedArray()
             }
+            val resolvedOptIns = resolveOptIns()
+            if (resolvedOptIns.isNotEmpty()) {
+                optIn = resolvedOptIns
+            }
         }
 
         if (builder.proguard != null && builder.proguard.isDebugModeEnabled()) {
@@ -235,6 +239,23 @@ class KotlinCompiler(
             BuildSettings.SETTING_JAVA_VERSION_1_9 -> "9"
             else -> "1.8"
         }
+    }
+
+    private fun resolveOptIns(): Array<String> {
+        val set = LinkedHashSet<String>()
+        val raw = builder.settings.getValue("kotlin_opt_ins", "") ?: ""
+        if (raw.isNotBlank()) {
+            raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }.forEach { set.add(it) }
+        }
+        val composeEnabled = ProjectSettings.SETTING_GENERIC_VALUE_TRUE ==
+            builder.settings.getValue(ProjectSettings.SETTING_ENABLE_COMPOSE, ProjectSettings.SETTING_GENERIC_VALUE_FALSE)
+        if (composeEnabled) {
+            set.add("androidx.compose.material3.ExperimentalMaterial3Api")
+            set.add("androidx.compose.foundation.layout.ExperimentalLayoutApi")
+            set.add("androidx.compose.foundation.ExperimentalFoundationApi")
+            set.add("androidx.compose.ui.ExperimentalComposeUiApi")
+        }
+        return set.toTypedArray()
     }
 
     private fun verifyKotlinVersionConsistency(classpathEntries: List<String>, plugins: List<File>) {
